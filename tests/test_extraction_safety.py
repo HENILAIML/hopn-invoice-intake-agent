@@ -133,3 +133,14 @@ def test_secret_never_leaks_in_api_error() -> None:
         ext.extract("Invoice text")
     assert secret_key not in str(exc_info.value)
     assert "[REDACTED]" in str(exc_info.value)
+
+
+def test_default_model_matches_committed_recordings(monkeypatch) -> None:
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    settings = Settings.from_env()
+    assert settings.gemini_model == "gemini-3.5-flash-lite"
+    recordings = list(settings.recordings_dir.glob("*.json"))
+    assert len(recordings) >= 7
+    for rec in recordings:
+        payload = json.loads(rec.read_text(encoding="utf-8"))
+        assert payload["model"] == settings.gemini_model

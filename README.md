@@ -51,7 +51,7 @@ cp .env.example .env
 Fill in:
 ```dotenv
 GEMINI_API_KEY=<your-gemini-api-key>
-GEMINI_MODEL=gemini-3.8-flash          # verify availability on your key; lighter option: gemini-3.5-flash-lite
+GEMINI_MODEL=gemini-3.5-flash-lite     # default matching committed recordings; gemini-3.8-flash may hit 503 high demand
 GEMINI_TIMEOUT_SECONDS=60
 GEMINI_MAX_RETRIES=3
 MONGODB_URI=                           # optional Section 4a telemetry logger (leave empty to turn off)
@@ -72,13 +72,19 @@ Both modes use a fresh temporary database, check all 7 synthetic sample PDFs, an
 
 ### 5. CLI Approval Demo
 
+**Replay mode (no API key required):**
 ```bash
-python cli.py process documents/samples --as-of 2026-12-26
+python cli.py process documents/samples --as-of 2026-12-26 --replay
 python cli.py list
 python cli.py show 1
 python cli.py approve 1 --user "Reviewer Name"
 python cli.py override 3 --action REJECT --user "Reviewer Name" --reason "Confirmed duplicate of #1"
 python cli.py audit
+```
+
+**Live mode (requires `GEMINI_API_KEY` in `.env`):**
+```bash
+python cli.py process documents/samples --as-of 2026-12-26
 ```
 
 Additional human-review commands:

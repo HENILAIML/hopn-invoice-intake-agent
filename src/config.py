@@ -36,7 +36,7 @@ class Settings:
     """Immutable runtime settings. Secrets are excluded from repr()."""
 
     gemini_api_key: str = field(default="", repr=False)
-    gemini_model: str = "gemini-3.8-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     gemini_timeout_seconds: int = 60
     gemini_max_retries: int = 3
     mongodb_uri: str = field(default="", repr=False)
@@ -59,7 +59,7 @@ class Settings:
     ) -> "Settings":
         return cls(
             gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-            gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash",
+            gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
             gemini_timeout_seconds=_get_int_env("GEMINI_TIMEOUT_SECONDS", 60, minimum=1),
             gemini_max_retries=_get_int_env("GEMINI_MAX_RETRIES", 3, minimum=1),
             mongodb_uri=os.getenv("MONGODB_URI", "").strip(),
