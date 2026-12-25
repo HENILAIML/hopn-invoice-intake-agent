@@ -85,6 +85,9 @@
   <!-- Compact collapsible filters (custom dropdowns — zero OS blue highlight) -->
   <div id="filter-drawer" class="drawer-panel {% if has_active_filters %}is-open{% endif %}">
     <form class="filter-row" method="get" action="{{ url_for('index') }}">
+      {% if overdue_filter == '1' %}
+        <input type="hidden" name="overdue" value="1">
+      {% endif %}
       <div>
         <label id="lbl-status">Status</label>
         <div class="cselect" data-cselect>
@@ -183,7 +186,7 @@
 
   <div class="table-scroll">
     {% if not docs %}
-      <p class="muted" style="padding: 2rem 1.25rem; text-align: center; margin: 0;">
+      <p class="muted empty-pad">
         No documents here. <a href="{{ url_for('index') }}">Show all</a>
       </p>
     {% else %}
@@ -258,7 +261,7 @@
         {% endfor %}
       </tbody>
     </table>
-    <p id="search-empty" class="muted" hidden style="padding: 1.5rem; text-align: center; margin: 0;">
+    <p id="search-empty" class="muted empty-pad" hidden>
       No matching rows found for your search.
     </p>
     {% endif %}

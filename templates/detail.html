@@ -128,7 +128,7 @@
                   </ul>
                 </div>
               </div>
-              <div style="flex: 1; min-width: 200px;">
+              <div class="flex-grow-md">
                 <label for="override_reason">Short Reason (required)</label>
                 <input class="full-width" id="override_reason" name="reason" type="text" placeholder="Why are you picking this instead?" required>
               </div>
@@ -188,7 +188,7 @@
           {% elif session.get('role') == 'approver' and not doc.decided_action %}
             <form class="inline-form mt-1" method="post" action="{{ url_for('action_resolve_finding', doc_id=doc.id, finding_id=f.id) }}">
               <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-              <input type="text" name="note" placeholder="Write a short note to resolve" required style="min-width: 240px;">
+              <input class="input-note-wide" type="text" name="note" placeholder="Write a short note to resolve" required>
               <button class="btn btn-sm" type="submit">Mark Resolved</button>
             </form>
           {% endif %}
@@ -229,7 +229,7 @@
           <label for="new_value">Correct Value</label>
           <input id="new_value" name="new_value" type="text" required>
         </div>
-        <div style="flex: 1; min-width: 180px;">
+        <div class="flex-grow-sm">
           <label for="cor_reason">Reason</label>
           <input class="full-width" id="cor_reason" name="reason" type="text" required>
         </div>
