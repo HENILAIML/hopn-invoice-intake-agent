@@ -1,0 +1,171 @@
+{% extends "base.html" %}
+{% block title %}Monthly Reports — HOPn Document Intake{% endblock %}
+{% block content %}
+<div class="page-title-row">
+  <div>
+    <h1 class="page-title">Monthly Report</h1>
+    <p class="page-subtitle">Built-in local summary from SQLite (not connected to live Microsoft Power BI)</p>
+  </div>
+  <div class="toolbar-actions">
+    <form class="inline-form" method="get" action="{{ url_for('reports') }}">
+      <select name="month" aria-label="Filter by month">
+        <option value="">All months</option>
+        {% for m in report.month_options %}
+          <option value="{{ m.value }}" {% if m.value == report.selected_month %}selected{% endif %}>{{ m.label }}</option>
+        {% endfor %}
+      </select>
+      <button class="btn btn-sm" type="submit">Apply</button>
+    </form>
+    <a class="btn btn-primary btn-sm" href="{{ url_for('reports_export_csv') }}">Download CSV</a>
+  </div>
+</div>
+
+{% if report.kpis.mixed_currency %}
+<div class="notice">Multiple currencies detected — totals below sum numeric amounts without currency conversion.</div>
+{% endif %}
+
+<!-- KPI Strip -->
+<div class="kpi-grid">
+  <div class="kpi-card">
+    <div class="kpi-label">Invoice Total</div>
+    <div class="kpi-value">{{ (report.kpis.currency ~ ' ') if report.kpis.currency else '' }}{{ report.kpis.total_spend }}</div>
+    <div class="kpi-sub">{{ report.kpis.doc_count }} document(s) in view</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Approved / Paid</div>
+    <div class="kpi-value">{{ (report.kpis.currency ~ ' ') if report.kpis.currency else '' }}{{ report.kpis.approved_spend }}</div>
+    <div class="kpi-sub">Approved mock payment files</div>
+  </div>
+  <div class="kpi-card kpi-amber">
+    <div class="kpi-label">Pending Approval</div>
+    <div class="kpi-value">{{ (report.kpis.currency ~ ' ') if report.kpis.currency else '' }}{{ report.kpis.pending_spend }}</div>
+    <div class="kpi-sub">Ready for human sign-off</div>
+  </div>
+  <div class="kpi-card kpi-rust">
+    <div class="kpi-label">Needs Attention</div>
+    <div class="kpi-value">{{ report.kpis.attention_count }}</div>
+    <div class="kpi-sub">Flagged, needs info, or overdue</div>
+  </div>
+</div>
+
+<!-- Visual Charts Row (pure CSS/SVG — zero external CDNs) -->
+<div class="chart-grid">
+  <div class="card">
+    <h2>Monthly Invoice Volume</h2>
+    {% if not report.monthly_rows %}
+      <p class="muted">No documents processed yet.</p>
+    {% else %}
+    <div class="vbar-chart" role="img" aria-label="Monthly invoice spend bar chart">
+      {% for r in report.monthly_rows %}
+      <div class="vbar-col" title="{{ r.label }}: {{ r.spend_str }} ({{ r.total_docs }} docs)">
+        <span class="vbar-amount">{{ r.spend_str }}</span>
+        {% set bar_h = r.bar_pct if r.bar_pct > 0 else 4 %}
+        <svg class="vbar-svg" viewBox="0 0 56 100" preserveAspectRatio="none" aria-hidden="true">
+          <rect x="0" y="0" width="56" height="100" rx="6" fill="#f2f0ea" />
+          <rect class="svg-bar-y" x="0" y="{{ 100 - bar_h }}" width="56" height="{{ bar_h }}" rx="6" fill="#0f5132" />
+        </svg>
+        <span class="vbar-label">{{ r.label }}</span>
+      </div>
+      {% endfor %}
+    </div>
+    <p class="muted mt-1" style="margin-bottom: 0;">Hover any bar for exact monthly count and spend.</p>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <h2>Status Breakdown</h2>
+    <div class="hbar-list">
+      {% set tone_hex = {'tone-forest': '#0f5132', 'tone-emerald': '#2d7a53', 'tone-amber': '#b45309', 'tone-rust': '#9a3412', 'tone-stone': '#78716c'} %}
+      {% for s in report.status_bars %}
+      <div>
+        <div class="hbar-meta">
+          <span class="hbar-name">{{ s.label }}</span>
+          <span class="hbar-val">{{ s.count }} ({{ s.pct }}%)</span>
+        </div>
+        <svg class="hbar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true">
+          <rect x="0" y="0" width="100" height="8" rx="4" fill="#f2f0ea" />
+          {% if s.pct > 0 %}
+          <rect class="svg-bar-x" x="0" y="0" width="{{ s.pct }}" height="8" rx="4" fill="{{ tone_hex.get(s.tone, '#0f5132') }}" />
+          {% endif %}
+        </svg>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+</div>
+
+<!-- Supplier Breakdown -->
+<div class="card">
+  <h2>Top Suppliers</h2>
+  {% if not report.supplier_rows %}
+    <p class="muted">No supplier data yet.</p>
+  {% else %}
+  <div class="hbar-list">
+    {% for sup in report.supplier_rows %}
+    <div>
+      <div class="hbar-meta">
+        <span class="hbar-name">{{ sup.supplier }}</span>
+        <span class="hbar-val">
+          {{ (report.kpis.currency ~ ' ') if report.kpis.currency else '' }}{{ sup.spend_str }}
+          &middot; {{ sup.count }} doc(s){% if sup.flagged %} &middot; {{ sup.flagged }} flagged{% endif %}
+        </span>
+      </div>
+      {% set sup_w = sup.bar_pct if sup.bar_pct > 0 else 4 %}
+      <svg class="hbar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true">
+        <rect x="0" y="0" width="100" height="8" rx="4" fill="#f2f0ea" />
+        <rect class="svg-bar-x" x="0" y="0" width="{{ sup_w }}" height="8" rx="4" fill="#0f5132" />
+      </svg>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+</div>
+
+<!-- Monthly Breakdown Table -->
+<div class="card card-flush">
+  <div class="card-header">
+    <h2>Monthly Summary Table</h2>
+    <span class="muted">Zero full IBANs included</span>
+  </div>
+  <div class="table-scroll">
+    {% if not report.monthly_rows %}
+      <p class="muted" style="padding: 1.5rem;">No monthly records yet.</p>
+    {% else %}
+    <table>
+      <thead>
+        <tr>
+          <th>Month</th>
+          <th class="text-right">Docs</th>
+          <th class="text-right">Invoices</th>
+          <th class="text-right">Letters</th>
+          <th class="text-right">Pending</th>
+          <th class="text-right">Flagged</th>
+          <th class="text-right">Overdue</th>
+          <th class="text-right">Approved</th>
+          <th class="text-right">Rejected</th>
+          <th class="text-right">Invoice Total</th>
+          <th class="text-right">Approved Total</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in report.monthly_rows %}
+        <tr>
+          <td><strong>{{ r.label }}</strong></td>
+          <td class="text-right tabular">{{ r.total_docs }}</td>
+          <td class="text-right tabular">{{ r.invoices }}</td>
+          <td class="text-right tabular">{{ r.letters }}</td>
+          <td class="text-right tabular">{{ r.pending_count }}</td>
+          <td class="text-right tabular">{{ r.flagged_count }}</td>
+          <td class="text-right tabular">{{ r.overdue_count }}</td>
+          <td class="text-right tabular">{{ r.approved_count }}</td>
+          <td class="text-right tabular">{{ r.rejected_count }}</td>
+          <td class="text-right mono tabular"><strong>{{ r.spend_str }}</strong></td>
+          <td class="text-right mono tabular">{{ r.approved_spend_str }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

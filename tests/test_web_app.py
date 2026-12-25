@@ -396,3 +396,36 @@ def test_ui_redesign_controls_eye_toggle_and_csp(
     date_html = client.get("/?issue_date=2026-12-01").get_data(as_text=True)
     assert "01_invoice_supplier_a.pdf" in date_html
     assert "07_overdue_invoice_supplier_a.pdf" not in date_html
+
+
+def test_monthly_report_and_csv_export_no_iban(
+    seeded_db: Path, tmp_path: Path, sample_fake_extractor, samples_dir: Path
+) -> None:
+    """Verify local monthly report view and formula-safe CSV export expose zero full IBANs."""
+    process_document(samples_dir / "01_invoice_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    process_document(samples_dir / "02_invoice_supplier_b.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    process_document(samples_dir / "05_bank_change_letter_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+
+    app, _ = _make_test_app(seeded_db, tmp_path)
+    client = app.test_client()
+
+    # Unauthenticated access redirects to login
+    assert client.get("/reports").status_code == 302
+    assert client.get("/reports/export.csv").status_code == 302
+
+    _login(client, "bob", "viewer-pass-test")
+    rep_res = client.get("/reports")
+    assert rep_res.status_code == 200
+    rep_html = rep_res.get_data(as_text=True)
+    assert "Monthly Report" in rep_html
+    assert "Dec 2026" in rep_html
+    assert "not connected to live Microsoft Power BI" in rep_html
+    assert OLD_IBAN not in rep_html and NEW_IBAN not in rep_html and SUP_B_IBAN not in rep_html
+
+    csv_res = client.get("/reports/export.csv")
+    assert csv_res.status_code == 200
+    assert "text/csv" in csv_res.mimetype
+    csv_text = csv_res.get_data(as_text=True)
+    assert "Month,Documents,Invoices,Bank Letters" in csv_text
+    assert "Dec 2026" in csv_text
+    assert OLD_IBAN not in csv_text and NEW_IBAN not in csv_text and SUP_B_IBAN not in csv_text

@@ -26,7 +26,9 @@ Important safety limits:
 from __future__ import annotations
 
 import argparse
+import csv
 import getpass
+import io
 import json
 import logging
 import os
@@ -35,7 +37,8 @@ import secrets
 import tempfile
 import time
 import uuid
-from datetime import date
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from functools import wraps
 from pathlib import Path
 from typing import Any, Callable
@@ -864,6 +867,191 @@ def create_app(
             demo_otp_mode=cfg.demo_otp_mode,
             active_challenge=active_challenge,
             demo_code=demo_code,
+        )
+
+    def _safe_csv_cell(value: Any) -> str:
+        """Neutralize CSV formula injection (Excel/Sheets) for exported report cells."""
+        text = mask_ibans_in_text(str(value if value is not None else ""))
+        if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+            return "'" + text
+        return text
+
+    def _parse_money(raw: Any) -> Decimal:
+        """Parse a normalized decimal string safely for read-only report totals."""
+        if raw is None:
+            return Decimal("0.00")
+        try:
+            return Decimal(str(raw).replace(",", "").strip())
+        except (InvalidOperation, ValueError):
+            return Decimal("0.00")
+
+    def _month_label(ym: str) -> str:
+        """Format YYYY-MM into a friendly short label such as 'Dec 2026'."""
+        try:
+            return datetime.strptime(ym, "%Y-%m").strftime("%b %Y")
+        except ValueError:
+            return ym
+
+    def _build_monthly_report(selected_month: str = "") -> dict[str, Any]:
+        """Aggregate read-only monthly, status, and supplier analytics from SQLite documents."""
+        docs = list_documents(cfg.db_path)
+        all_months: set[str] = set()
+        for d in docs:
+            src_date = (d.get("invoice_date_iso") or d.get("created_at") or "")[:7]
+            if re.match(r"^\d{4}-\d{2}$", src_date):
+                all_months.add(src_date)
+        sorted_months = sorted(all_months)
+        active_docs = [
+            d for d in docs
+            if not selected_month or (d.get("invoice_date_iso") or d.get("created_at") or "")[:7] == selected_month
+        ]
+
+        monthly_map: dict[str, dict[str, Any]] = {}
+        for d in docs:
+            ym = (d.get("invoice_date_iso") or d.get("created_at") or "Unknown")[:7]
+            if not re.match(r"^\d{4}-\d{2}$", ym):
+                ym = "Unknown"
+            bucket = monthly_map.setdefault(
+                ym,
+                {
+                    "month": ym,
+                    "label": _month_label(ym),
+                    "total_docs": 0,
+                    "invoices": 0,
+                    "letters": 0,
+                    "approved_count": 0,
+                    "pending_count": 0,
+                    "flagged_count": 0,
+                    "rejected_count": 0,
+                    "overdue_count": 0,
+                    "spend_total": Decimal("0.00"),
+                    "approved_spend": Decimal("0.00"),
+                },
+            )
+            bucket["total_docs"] += 1
+            if d.get("document_type") == "invoice":
+                bucket["invoices"] += 1
+            elif d.get("document_type") == "supplier_letter":
+                bucket["letters"] += 1
+            st = d.get("status") or ""
+            amt = _parse_money(d.get("total"))
+            if d.get("document_type") == "invoice":
+                bucket["spend_total"] += amt
+            if st == "APPROVED":
+                bucket["approved_count"] += 1
+                bucket["approved_spend"] += amt
+            elif st == "PENDING_APPROVAL":
+                bucket["pending_count"] += 1
+            elif st == "FLAGGED":
+                bucket["flagged_count"] += 1
+            elif st == "REJECTED":
+                bucket["rejected_count"] += 1
+            if d.get("overdue"):
+                bucket["overdue_count"] += 1
+
+        monthly_rows = [monthly_map[k] for k in sorted(monthly_map.keys())]
+        max_spend = max((r["spend_total"] for r in monthly_rows), default=Decimal("0.00"))
+        for r in monthly_rows:
+            r["bar_pct"] = int((r["spend_total"] / max_spend * 100)) if max_spend > 0 else 0
+            r["spend_str"] = f"{r['spend_total']:.2f}"
+            r["approved_spend_str"] = f"{r['approved_spend']:.2f}"
+
+        # Status breakdown for the active month filter (or all months)
+        status_order = [
+            ("PENDING_APPROVAL", "Pending", "tone-emerald"),
+            ("APPROVED", "Approved / Paid", "tone-forest"),
+            ("FLAGGED", "Flagged", "tone-rust"),
+            ("NEEDS_CLARIFICATION", "Needs Info", "tone-amber"),
+            ("REJECTED", "Rejected", "tone-stone"),
+        ]
+        total_active = len(active_docs)
+        status_bars = []
+        for code, lbl, tone in status_order:
+            cnt = sum(1 for d in active_docs if d.get("status") == code)
+            pct = round((cnt / total_active) * 100) if total_active else 0
+            status_bars.append({"code": code, "label": lbl, "count": cnt, "pct": pct, "tone": tone})
+
+        # Top suppliers spend aggregation
+        sup_map: dict[str, dict[str, Any]] = {}
+        currencies: set[str] = set()
+        for d in active_docs:
+            if d.get("currency"):
+                currencies.add(d["currency"])
+            name = d.get("supplier_name") or "Unknown Supplier"
+            sb = sup_map.setdefault(name, {"supplier": name, "count": 0, "spend": Decimal("0.00"), "flagged": 0})
+            sb["count"] += 1
+            if d.get("document_type") == "invoice":
+                sb["spend"] += _parse_money(d.get("total"))
+            if d.get("status") == "FLAGGED":
+                sb["flagged"] += 1
+        sup_rows = sorted(sup_map.values(), key=lambda x: (x["spend"], x["count"]), reverse=True)
+        max_sup = max((s["spend"] for s in sup_rows), default=Decimal("0.00"))
+        for s in sup_rows:
+            s["bar_pct"] = int((s["spend"] / max_sup * 100)) if max_sup > 0 else 0
+            s["spend_str"] = f"{s['spend']:.2f}"
+
+        total_spend = sum((_parse_money(d.get("total")) for d in active_docs if d.get("document_type") == "invoice"), Decimal("0.00"))
+        approved_spend = sum((_parse_money(d.get("total")) for d in active_docs if d.get("status") == "APPROVED"), Decimal("0.00"))
+        pending_spend = sum((_parse_money(d.get("total")) for d in active_docs if d.get("status") == "PENDING_APPROVAL"), Decimal("0.00"))
+        attention_count = sum(1 for d in active_docs if d.get("status") in ("FLAGGED", "NEEDS_CLARIFICATION") or d.get("overdue"))
+        currency_label = next(iter(currencies)) if len(currencies) == 1 else ("Mixed" if currencies else "")
+
+        return {
+            "months": sorted_months,
+            "month_options": [{"value": m, "label": _month_label(m)} for m in sorted_months],
+            "selected_month": selected_month,
+            "monthly_rows": monthly_rows,
+            "status_bars": status_bars,
+            "supplier_rows": sup_rows,
+            "kpis": {
+                "doc_count": total_active,
+                "total_spend": f"{total_spend:.2f}",
+                "approved_spend": f"{approved_spend:.2f}",
+                "pending_spend": f"{pending_spend:.2f}",
+                "attention_count": attention_count,
+                "currency": currency_label,
+                "mixed_currency": len(currencies) > 1,
+            },
+        }
+
+    @app.route("/reports")
+    @_require_login
+    def reports():
+        """Render the read-only local monthly BI report (pure SVG/CSS, no external Power BI/CDN)."""
+        selected_month = (request.args.get("month") or "").strip()
+        report = _build_monthly_report(selected_month)
+        return render_template("reports.html", report=report)
+
+    @app.route("/reports/export.csv")
+    @_require_login
+    def reports_export_csv():
+        """Download the monthly summary table as a formula-safe CSV with no full IBANs."""
+        report = _build_monthly_report()
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([
+            "Month", "Documents", "Invoices", "Bank Letters",
+            "Approved Count", "Pending Count", "Flagged Count",
+            "Rejected Count", "Overdue Count", "Invoice Total", "Approved Total",
+        ])
+        for r in report["monthly_rows"]:
+            writer.writerow([
+                _safe_csv_cell(r["label"]),
+                r["total_docs"],
+                r["invoices"],
+                r["letters"],
+                r["approved_count"],
+                r["pending_count"],
+                r["flagged_count"],
+                r["rejected_count"],
+                r["overdue_count"],
+                _safe_csv_cell(r["spend_str"]),
+                _safe_csv_cell(r["approved_spend_str"]),
+            ])
+        return Response(
+            buf.getvalue(),
+            mimetype="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="hopn_monthly_report.csv"'},
         )
 
     @app.route("/audit")

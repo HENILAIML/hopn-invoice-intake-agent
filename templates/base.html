@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}HOPn Document Intake{% endblock %}</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='4') }}">
 </head>
 <body>
   <div class="topbar-accent" aria-hidden="true"></div>
@@ -19,6 +19,7 @@
     {% if session.get('user') %}
     <nav class="nav" aria-label="Main navigation">
       <a class="nav-link {% if request.endpoint == 'index' %}is-active{% endif %}" href="{{ url_for('index') }}">Documents</a>
+      <a class="nav-link {% if request.endpoint == 'reports' %}is-active{% endif %}" href="{{ url_for('reports') }}">Reports</a>
       <a class="nav-link {% if request.endpoint == 'audit' %}is-active{% endif %}" href="{{ url_for('audit') }}">Activity Log</a>
       <span class="nav-sep" aria-hidden="true"></span>
       <span class="nav-user"><strong>{{ session['user'] }}</strong> &middot; {{ session['role'] }}</span>
@@ -40,6 +41,6 @@
     {% block content %}{% endblock %}
   </main>
 
-  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+  <script src="{{ url_for('static', filename='app.js', v='4') }}" defer></script>
 </body>
 </html>
