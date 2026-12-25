@@ -392,6 +392,22 @@ def test_xss_escaping_and_bad_or_oversized_uploads(seeded_db: Path, tmp_path: Pa
     res_bad = client.post("/upload", data={"csrf_token": tok, "pdf_file": (io.BytesIO(b"hello"), "evil.txt")}, content_type="multipart/form-data", follow_redirects=True)
     assert "only .pdf files" in res_bad.get_data(as_text=True).lower()
 
+    # Missing replay recording on a new PDF gives a clear plain-English error (never leaks secrets)
+    novel_pdf = tmp_path / "novel_for_replay.pdf"
+    _make_iban_invoice_pdf(novel_pdf, "NOVEL-999", OLD_IBAN)
+    app_rep, _ = _make_test_app(seeded_db, tmp_path)
+    c_rep = app_rep.test_client()
+    _login(c_rep, "alice", "approver-pass-test")
+    tok_rep = _extract_csrf(c_rep.get("/").get_data(as_text=True))
+    res_miss = c_rep.post(
+        "/upload",
+        data={"csrf_token": tok_rep, "pdf_file": (io.BytesIO(novel_pdf.read_bytes()), "novel.pdf")},
+        content_type="multipart/form-data",
+        follow_redirects=True,
+    )
+    assert res_miss.status_code == 200
+    assert "No recording found" in res_miss.get_data(as_text=True) or "replay" in res_miss.get_data(as_text=True).lower()
+
     # Oversized upload rejected with HTTP 413
     res_big = client.post("/upload", data={"csrf_token": tok, "pdf_file": (io.BytesIO(b"%PDF-1.4\n" + b"0" * 2048), "big.pdf")}, content_type="multipart/form-data")
     assert res_big.status_code == 413

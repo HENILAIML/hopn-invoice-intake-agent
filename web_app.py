@@ -351,7 +351,7 @@ def create_app(
     users: dict[str, dict[str, str]] | None = None,
     extractor_factory: Callable[[Settings], Any] | None = None,
     secret_key: str | None = None,
-    upload_replay_default: bool = True,
+    upload_replay_default: bool = False,
 ) -> Flask:
     """Create and configure the Flask review app without performing any SQL writes directly.
 
@@ -660,7 +660,13 @@ def create_app(
                 )
             return redirect(url_for("document_detail", doc_id=res["document_id"]))
         except Exception as exc:
-            flash(f"Upload processing failed: {_safe_error_text(exc, cfg)}", "error")
+            err_msg = _safe_error_text(exc, cfg)
+            if "No recording found" in err_msg or "missing recording" in err_msg.lower():
+                err_msg = (
+                    "Offline replay mode has no saved response for this new PDF. "
+                    "Set GEMINI_API_KEY in .env and restart to analyze new PDFs live."
+                )
+            flash(f"Upload processing failed: {err_msg}", "error")
             return redirect(url_for("index"))
 
     @app.route("/documents/<int:doc_id>")
