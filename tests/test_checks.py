@@ -322,6 +322,31 @@ def test_conflicting_totals_check_ignores_subtotal_and_only_gets_stricter() -> N
     assert any(f.code == "uncertain_required_field" for f in s_bad.findings)
 
 
+def test_conflicting_totals_ignores_vat_tax_net_total_labels() -> None:
+    inv = VerifiedInvoiceFields(
+        supplier_name=_vf("Northstar Components Ltd"),
+        invoice_number=_vf("VAT-MIX-001"),
+        invoice_date=_vf("2026-12-11"),
+        due_date=_vf("2027-01-10"),
+        currency=_vf("EUR"),
+        subtotal=_vf("300.00"),
+        vat_amount=_vf("39.00"),
+        total=_vf("339.00"),
+    )
+    s_ok = run_all_checks(
+        sha256="vt1",
+        extraction=VerifiedExtractionResult(document_type="invoice", invoice=inv),
+        doc_read=_empty_read(
+            "Subtotal: EUR 300.00\nVAT Total: EUR 39.00\nTax Total: EUR 39.00\nNet Total: EUR 300.00\nTotal: EUR 339.00"
+        ),
+        trusted_suppliers=_trusted(),
+        earlier_documents=[],
+        as_of=date(2026, 12, 26),
+    )
+    assert not any(c.name == "conflicting_totals" and c.status == "FAILED" for c in s_ok.checks)
+    assert not any(f.code == "uncertain_required_field" for f in s_ok.findings)
+
+
 def test_discount_vat_post_discount_n04_valid_and_invalid() -> None:
     from src.proposer import propose_action
 

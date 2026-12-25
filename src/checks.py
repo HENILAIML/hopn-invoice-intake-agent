@@ -65,9 +65,16 @@ SUSPICIOUS_PHRASE_PATTERNS = [
 ]
 
 _ISO_CURRENCIES_RE = re.compile(r"\b(EUR|USD|GBP|CHF|INR|JPY|CAD|AUD|SEK|NOK|DKK|PLN|CZK|KWD|BHD|OMR|KRW)\b")
-# Match total/amount-due lines while explicitly excluding "subtotal", "sub-total", and "line total".
+# Match total/amount-due lines while excluding "subtotal", "line total", "VAT total", "tax total", "net total", "discount total".
 _TOTAL_LABEL_RE = re.compile(
-    r"(?<!sub)(?<!sub-)(?<!line )(?<!line-)\b(grand\s+total|total\s+due|amount\s+due|balance\s+due|invoice\s+total|total)\b\s*(?:/\s*(?:grand\s+total|total\s+due|amount\s+due|balance\s+due|total)\b)?\s*[:=]\s*(?:[A-Z]{3}\s+|[€$£]\s*)?(-?\d[\d.,]*)",
+    r"(?<!sub)(?<!sub-)(?<!line )(?<!line-)(?<!vat )(?<!tax )(?<!net )(?<!discount )"
+    r"\b(grand\s+total|total\s+due|amount\s+due|balance\s+due|invoice\s+total|total)\b"
+    r"\s*(?:/\s*(?:grand\s+total|total\s+due|amount\s+due|balance\s+due|total)\b)?"
+    r"\s*[:=]\s*(?:[A-Z]{3}\s+|[€$£]\s*)?(-?\d[\d.,]*)",
+    re.IGNORECASE,
+)
+_EXCLUDED_TOTAL_LINE_RE = re.compile(
+    r"\b(?:sub[\s\-]?total|line\s+total|vat\s+total|tax\s+total|net\s+total|discount\s+total)\b",
     re.IGNORECASE,
 )
 
@@ -574,12 +581,10 @@ def _check_arithmetic(
             )
         )
 
-    # Deterministic conflicting-totals check (ignores "Subtotal" and "Line Total"; may only make result stricter).
+    # Deterministic conflicting-totals check (ignores Subtotal, Line/VAT/Tax/Net/Discount Total; stricter-only).
     total_candidates: list[Decimal] = []
     for line in doc_read.visible_text_for_model.splitlines():
-        if re.search(r"\bsub[\s\-]?total\b", line, re.IGNORECASE):
-            continue
-        if re.search(r"\bline\s+total\b", line, re.IGNORECASE):
+        if _EXCLUDED_TOTAL_LINE_RE.search(line):
             continue
         for match in _TOTAL_LABEL_RE.finditer(line):
             amt = parse_decimal(match.group(2))
