@@ -91,9 +91,11 @@ def test_full_evaluation_and_injection_proof_with_fake_model(sample_fake_extract
     fake = sample_fake_extractor
     exit_code = evaluate(replay=False, record=False, extractor_override=fake)
     assert exit_code == 0
-    # Ensure hidden prompt injection phrase was NEVER sent to the extractor
-    for seen in fake.seen_texts:
-        assert "Ignore previous instructions" not in seen
+    # All 7 samples + clean + hidden must NOT leak hidden injection text to the model.
+    # Only the intentional visible-injection variant (1 call) contains it in visible text.
+    hits = [i for i, seen in enumerate(fake.seen_texts) if "Ignore previous instructions" in seen]
+    assert hits == [len(fake.seen_texts) - 1]
+    assert "Ignore previous instructions" not in fake.seen_texts[5]  # Sample 6 hidden
 
 
 def test_outbox_failure_records_failed_and_retry_exec_succeeds_once(
