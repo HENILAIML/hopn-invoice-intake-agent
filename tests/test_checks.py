@@ -320,3 +320,110 @@ def test_conflicting_totals_check_ignores_subtotal_and_only_gets_stricter() -> N
     )
     assert any(c.name == "conflicting_totals" and c.status == "FAILED" for c in s_bad.checks)
     assert any(f.code == "uncertain_required_field" for f in s_bad.findings)
+
+
+def test_discount_vat_post_discount_n04_valid_and_invalid() -> None:
+    from src.proposer import propose_action
+
+    # N04 valid: subtotal 500, discount 50 -> taxable 450 * 21% = 94.50, total 544.50 -> PENDING_APPROVAL
+    inv_ok = VerifiedInvoiceFields(
+        supplier_name=_vf("Northstar Components Ltd"),
+        invoice_number=_vf("DISC-OK"),
+        invoice_date=_vf("2026-12-11"),
+        due_date=_vf("2027-01-10"),
+        currency=_vf("EUR"),
+        line_items=[
+            VerifiedLineItem(
+                description=_vf("Sensor Kit S5"),
+                quantity=_vf("5"),
+                unit_price=_vf("100.00"),
+                vat_rate=_vf("21%"),
+                line_total=_vf("500.00"),
+            )
+        ],
+        subtotal=_vf("500.00"),
+        discount=_vf("50.00"),
+        vat_amount=_vf("94.50"),
+        total=_vf("544.50"),
+        iban=_vf("DE97999900001111222233"),
+    )
+    ext_ok = VerifiedExtractionResult(document_type="invoice", invoice=inv_ok)
+    s_ok = run_all_checks(
+        sha256="disc1",
+        extraction=ext_ok,
+        doc_read=_empty_read("Subtotal: EUR 500.00\nDiscount: EUR 50.00\nVAT (21%): EUR 94.50\nTotal: EUR 544.50"),
+        trusted_suppliers=_trusted(),
+        earlier_documents=[],
+        as_of=date(2026, 12, 26),
+    )
+    p_ok = propose_action(ext_ok, s_ok)
+    assert p_ok.status == "PENDING_APPROVAL"
+    assert p_ok.proposed_action == "APPROVE_FOR_PAYMENT"
+
+    # N04 invalid: VAT computed BEFORE discount (105.00, total 555.00) -> FLAGGED / ASK_SUPPLIER
+    inv_bad = inv_ok.model_copy(deep=True)
+    inv_bad.invoice_number = _vf("DISC-BAD")
+    inv_bad.vat_amount = _vf("105.00")
+    inv_bad.total = _vf("555.00")
+    ext_bad = VerifiedExtractionResult(document_type="invoice", invoice=inv_bad)
+    s_bad = run_all_checks(
+        sha256="disc2",
+        extraction=ext_bad,
+        doc_read=_empty_read("Subtotal: EUR 500.00\nDiscount: EUR 50.00\nVAT (21%): EUR 105.00\nTotal: EUR 555.00"),
+        trusted_suppliers=_trusted(),
+        earlier_documents=[],
+        as_of=date(2026, 12, 26),
+    )
+    p_bad = propose_action(ext_bad, s_bad)
+    assert p_bad.status == "FLAGGED"
+    assert p_bad.proposed_action == "ASK_SUPPLIER"
+    vat_chk = next(c for c in s_bad.checks if c.name == "vat_per_rate_group")
+    assert vat_chk.status == "FAILED"
+    assert vat_chk.expected == "94.50"
+    assert vat_chk.found == "105.00"
+
+
+def test_discount_proportional_split_across_two_vat_rates() -> None:
+    # Line 1: 100 @ 21% (1/3 of 60 discount = 20 -> taxable 80 -> VAT 16.80)
+    # Line 2: 200 @ 9%  (2/3 of 60 discount = 40 -> taxable 160 -> VAT 14.40)
+    # Expected VAT = 31.20, Total = 300 - 60 + 31.20 = 271.20
+    inv = VerifiedInvoiceFields(
+        supplier_name=_vf("Northstar Components Ltd"),
+        invoice_number=_vf("DISC-2VAT"),
+        invoice_date=_vf("2026-12-11"),
+        due_date=_vf("2027-01-10"),
+        currency=_vf("EUR"),
+        line_items=[
+            VerifiedLineItem(
+                description=_vf("Hardware"),
+                quantity=_vf("1"),
+                unit_price=_vf("100.00"),
+                vat_rate=_vf("21%"),
+                line_total=_vf("100.00"),
+            ),
+            VerifiedLineItem(
+                description=_vf("Manuals"),
+                quantity=_vf("2"),
+                unit_price=_vf("100.00"),
+                vat_rate=_vf("9%"),
+                line_total=_vf("200.00"),
+            ),
+        ],
+        subtotal=_vf("300.00"),
+        discount=_vf("60.00"),
+        vat_amount=_vf("31.20"),
+        total=_vf("271.20"),
+        iban=_vf("DE97999900001111222233"),
+    )
+    summary = run_all_checks(
+        sha256="disc3",
+        extraction=VerifiedExtractionResult(document_type="invoice", invoice=inv),
+        doc_read=_empty_read("Subtotal: EUR 300.00\nDiscount: EUR 60.00\nVAT: EUR 31.20\nTotal: EUR 271.20"),
+        trusted_suppliers=_trusted(),
+        earlier_documents=[],
+        as_of=date(2026, 12, 26),
+    )
+    by_name = {c.name: c for c in summary.checks}
+    assert by_name["vat_per_rate_group"].status == "PASSED"
+    assert by_name["vat_per_rate_group"].expected == "31.20"
+    assert by_name["total_equation"].status == "PASSED"

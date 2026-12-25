@@ -20,7 +20,10 @@ data/*.db
 outbox/
 hold_list/
 
-# OS / editor
+# OS / editor / temp files
+*.tmp
+*.bak
+*.swp
 .DS_Store
 Thumbs.db
 .vscode/

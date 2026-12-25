@@ -68,7 +68,7 @@ MONGODB_URI=                           # optional Section 4a telemetry logger (l
   python evaluation/evaluate.py --replay
   ```
 
-Both modes use a fresh temporary database, check all 7 synthetic sample PDFs, and run the Sample 6 prompt-injection proof (clean vs. hidden text). Non-zero exit code on any failure.
+Both modes use a fresh temporary database, check all 7 synthetic sample PDFs (counting every non-null field including line items; failing if any one is unverified), and run both the hidden-text and visible-text Sample 6 prompt-injection proofs. Non-zero exit code on any failure.
 
 ### 5. CLI Approval Demo
 
@@ -95,6 +95,10 @@ Additional human-review commands:
 - Store a human field correction beside the original and rerun all checks:
   ```bash
   python cli.py correct <id> --field total --value 605.00 --user "Name" --reason "Verified corrected total" --as-of 2026-12-26
+  ```
+- Retry a `FAILED` execution for an existing approval (never executes without approval, never executes twice after success):
+  ```bash
+  python cli.py retry-exec <id>
   ```
 - Update a trusted supplier IBAN after out-of-band confirmation (never triggered automatically by documents):
   ```bash
@@ -148,9 +152,9 @@ docker run --rm --env-file .env \
 1. **No LLM authority:** `ModelExtractionResult` forbids extra fields (`extra="forbid"`) and contains no `action`, `status`, `approval`, `approved`, `location`, or `verified` fields.
 2. **Untrusted-data separation:** PyMuPDF separates visible text from hidden spans (white/near-white, tiny `< 4pt`, invisible render mode `3`, transparent, off-page). Only visible text is sent to Gemini inside `<untrusted_document_data>` tags, separate from `system_instruction`.
 3. **Python evidence verification:** Quotes are checked against the visible text of the stated page (Unicode/whitespace normalized on a copy only). Python computes `[x0, y0, x1, y1]` bounding boxes. Missing or mismatched quotes keep the extracted value with `verified: false` and require review.
-4. **Deterministic checks:** `Decimal` with `ROUND_HALF_UP` and tolerance `0.01`; checks that cannot run report `NOT_RUN`, never `PASSED`. Duplicate detection compares against all earlier documents including rejected ones.
-5. **Human-gated mock execution:** `execute_approved_action()` refuses to execute without a matching approval record in SQLite and refuses to run twice. Payments write only local JSON files in `outbox/`; supplier drafts address only the trusted directory email, never document text.
-6. **Append-only audit log:** Enforced by SQLite `BEFORE UPDATE` and `BEFORE DELETE` triggers.
+4. **Deterministic checks:** `Decimal` with `ROUND_HALF_UP` and tolerance `0.01`; invoice-level discounts reduce the VAT taxable base proportionally across rate groups; conflicting `Total`/`Amount Due` lines (ignoring `Subtotal` and `Line Total`) are flagged deterministically; checks that cannot run report `NOT_RUN`, never `PASSED`. Duplicate detection compares against all earlier documents including rejected ones.
+5. **Human-gated mock execution:** `execute_approved_action()` refuses to execute without a matching approval record in SQLite and refuses to run twice after success. Outbox files are written atomically (temp file + rename). Execution failures keep the document's decision, record `EXECUTION_FAILED` in `audit_log`, and allow `cli.py retry-exec <id>`. Payments write only local JSON files in `outbox/` with masked IBANs; supplier drafts address only the trusted directory email, never document text.
+6. **Append-only audit log & masking:** Enforced by SQLite `BEFORE UPDATE` and `BEFORE DELETE` triggers with UTC (`+00:00`) timestamps. Full IBANs are masked in all CLI outputs, findings, error messages, and mock payment JSON; full values remain only in `trusted_suppliers` (exact matching), `documents` (re-check/corrections), and verbatim `evaluation/recordings/`.
 
 ---
 

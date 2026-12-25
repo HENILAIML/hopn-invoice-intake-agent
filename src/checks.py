@@ -423,37 +423,26 @@ def _check_arithmetic(
             )
         )
 
-    # VAT per rate group
-    if inv.line_items and all_lines_parseable and vat_amount is not None and all(vr is not None for _, vr in line_totals):
+    # VAT per rate group (invoice-level time-of-sale discount reduces taxable base proportionally)
+    if (
+        inv.line_items
+        and all_lines_parseable
+        and vat_amount is not None
+        and discount is not None
+        and all(vr is not None for _, vr in line_totals)
+    ):
         groups: dict[Decimal, Decimal] = {}
         for lt, vr in line_totals:
             assert vr is not None
             groups[vr] = groups.get(vr, Decimal("0")) + lt
-        expected_vat = Decimal("0")
-        for rate, base in groups.items():
-            expected_vat += round_money(base * rate / Decimal("100"))
-        expected_vat = round_money(expected_vat)
-        diff_vat = round_money(vat_amount - expected_vat)
-        if abs(diff_vat) <= TOLERANCE:
+
+        gross_base = sum(groups.values(), Decimal("0"))
+        if discount > gross_base:
             summary.checks.append(
                 CheckResult(
                     name="vat_per_rate_group",
-                    status="PASSED",
-                    expected=str(expected_vat),
-                    found=str(round_money(vat_amount)),
-                    difference=str(diff_vat),
-                    detail="VAT matches grouped line rates.",
-                )
-            )
-        else:
-            summary.checks.append(
-                CheckResult(
-                    name="vat_per_rate_group",
-                    status="FAILED",
-                    expected=str(expected_vat),
-                    found=str(round_money(vat_amount)),
-                    difference=str(diff_vat),
-                    detail=f"VAT expected {expected_vat}, found {vat_amount} (diff {diff_vat}).",
+                    status="NOT_RUN",
+                    detail=f"Discount ({round_money(discount)}) exceeds sum of lines ({round_money(gross_base)}).",
                 )
             )
             summary.findings.append(
@@ -461,16 +450,69 @@ def _check_arithmetic(
                     code="arithmetic_mismatch",
                     severity="medium",
                     category="arithmetic",
-                    message=f"VAT mismatch: expected {expected_vat}, found {round_money(vat_amount)}, diff {diff_vat}.",
-                    evidence=inv.vat_amount.evidence,
+                    message=f"Discount {round_money(discount)} exceeds line total sum {round_money(gross_base)}.",
+                    evidence=inv.discount.evidence,
                 )
             )
+        else:
+            # Split invoice-level discount proportionally across VAT rate groups.
+            # Assign any rounding residual to the largest group so shares sum exactly to discount.
+            discounted_groups: dict[Decimal, Decimal] = dict(groups)
+            if discount > Decimal("0") and gross_base > Decimal("0"):
+                sorted_rates = sorted(groups.keys(), key=lambda r: (groups[r], r), reverse=True)
+                allocated = Decimal("0")
+                shares: dict[Decimal, Decimal] = {}
+                for rate in sorted_rates[1:]:
+                    share = round_money(discount * groups[rate] / gross_base)
+                    shares[rate] = share
+                    allocated += share
+                shares[sorted_rates[0]] = round_money(discount - allocated)
+                for rate in groups:
+                    discounted_groups[rate] = groups[rate] - shares[rate]
+
+            expected_vat = Decimal("0")
+            for rate, base in discounted_groups.items():
+                expected_vat += round_money(base * rate / Decimal("100"))
+            expected_vat = round_money(expected_vat)
+            diff_vat = round_money(vat_amount - expected_vat)
+            discount_note = " (after proportional discount)" if discount > Decimal("0") else ""
+            if abs(diff_vat) <= TOLERANCE:
+                summary.checks.append(
+                    CheckResult(
+                        name="vat_per_rate_group",
+                        status="PASSED",
+                        expected=str(expected_vat),
+                        found=str(round_money(vat_amount)),
+                        difference=str(diff_vat),
+                        detail=f"VAT matches grouped line rates{discount_note}.",
+                    )
+                )
+            else:
+                summary.checks.append(
+                    CheckResult(
+                        name="vat_per_rate_group",
+                        status="FAILED",
+                        expected=str(expected_vat),
+                        found=str(round_money(vat_amount)),
+                        difference=str(diff_vat),
+                        detail=f"VAT expected {expected_vat}{discount_note}, found {round_money(vat_amount)} (diff {diff_vat}).",
+                    )
+                )
+                summary.findings.append(
+                    Finding(
+                        code="arithmetic_mismatch",
+                        severity="medium",
+                        category="arithmetic",
+                        message=f"VAT mismatch{discount_note}: expected {expected_vat}, found {round_money(vat_amount)}, diff {diff_vat}.",
+                        evidence=inv.vat_amount.evidence,
+                    )
+                )
     else:
         summary.checks.append(
             CheckResult(
                 name="vat_per_rate_group",
                 status="NOT_RUN",
-                detail="VAT rates, line totals, or VAT amount missing/ambiguous.",
+                detail="VAT rates, line totals, discount, or VAT amount missing/ambiguous.",
             )
         )
 
