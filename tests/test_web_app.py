@@ -475,3 +475,61 @@ def test_monthly_report_and_csv_export_no_iban(
     assert "Month,Documents,Invoices,Bank Letters" in csv_text
     assert "Dec 2026" in csv_text
     assert OLD_IBAN not in csv_text and NEW_IBAN not in csv_text and SUP_B_IBAN not in csv_text
+
+
+def test_edit_after_reject_on_hold_waiting_keeps_approved_locked(
+    seeded_db: Path, tmp_path: Path, sample_fake_extractor, samples_dir: Path
+) -> None:
+    """Allow human field corrections on REJECTED/ON_HOLD/AWAITING_SUPPLIER (rerunning all checks),
+    preserving full audit history, while keeping APPROVED strictly immutable.
+    """
+    r1 = process_document(samples_dir / "01_invoice_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    r4 = process_document(samples_dir / "04_bad_arithmetic_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+
+    app, settings = _make_test_app(seeded_db, tmp_path)
+    client = app.test_client()
+    _login(client, "alice", "approver-pass-test")
+    tok = _extract_csrf(client.get(f"/documents/{r1['document_id']}").get_data(as_text=True))
+
+    # 1. Approve #1 -> APPROVED stays strictly locked (cannot edit!)
+    client.post(f"/documents/{r1['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
+    res_app_edit = client.post(
+        f"/documents/{r1['document_id']}/correct",
+        data={"csrf_token": tok, "field_path": "total", "new_value": "999.00", "reason": "try edit paid"},
+        follow_redirects=True,
+    )
+    assert "locked for payment safety" in res_app_edit.get_data(as_text=True)
+
+    # 2. Reject #4 (bad arithmetic) -> editing wrong total reruns checks & unlocks review
+    r_rej = client.post(
+        f"/documents/{r4['document_id']}/override",
+        data={"csrf_token": tok, "action": "REJECT", "reason": "bad total initially"},
+        follow_redirects=True,
+    )
+    assert "REJECTED" in r_rej.get_data(as_text=True)
+
+    # While still REJECTED, 'Fix a Value' form IS visible (unlike APPROVED)
+    rej_html = client.get(f"/documents/{r4['document_id']}").get_data(as_text=True)
+    assert "Save Fix &amp; Recheck" in rej_html
+
+    # Direct approve on REJECTED without fixing/reopening is STILL refused
+    r_direct = client.post(f"/documents/{r4['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
+    assert "already decided" in r_direct.get_data(as_text=True)
+
+    # Fix #4 total to match arithmetic (605.00) -> checks rerun -> moves to PENDING_APPROVAL
+    res_fix = client.post(
+        f"/documents/{r4['document_id']}/correct",
+        data={"csrf_token": tok, "field_path": "total", "new_value": "605.00", "reason": "Corrected total after supplier confirmed"},
+        follow_redirects=True,
+    )
+    assert "Corrected total. New status: PENDING_APPROVAL" in res_fix.get_data(as_text=True)
+
+    # Prior REJECTED history remains intact in immutable audit_log
+    audit_html = client.get("/audit").get_data(as_text=True)
+    assert "bad total initially" in audit_html
+    assert "Corrected total after supplier confirmed" in audit_html
+
+    # Now clean #4 can be approved once -> payment JSON created
+    res_final = client.post(f"/documents/{r4['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
+    assert "APPROVED" in res_final.get_data(as_text=True)
+    assert (settings.outbox_dir / f"payment_doc_{r4['document_id']}.json").exists()

@@ -83,7 +83,11 @@
           <span class="badge badge-ok">Final: {{ doc.decided_action|short_action }}</span>
           <p class="muted mt-1 mb-0">
             Decided by <strong>{{ doc.decided_by }}</strong> on <span class="mono">{{ doc.decided_at|short_ts }}</span>.
-            Decisions are locked for payment safety (cannot be changed after approval).
+            {% if doc.status == 'APPROVED' %}
+              Approved payments are permanently locked for safety.
+            {% else %}
+              To edit this {{ doc.status|short_status }} document, use <strong>Fix a Value</strong> below — all checks will rerun and past history stays in Activity Log.
+            {% endif %}
             {% if doc.execution %}
               File status: <strong>{{ doc.execution.status }}</strong> — {{ doc.execution.result }}
             {% endif %}
@@ -211,11 +215,17 @@
       {% endif %}
     </div>
 
-    <!-- Fix a Value (Corrections stored beside original) -->
-    {% if corrections or (session.get('role') == 'approver' and not doc.decided_action and doc.status != 'FAILED') %}
+    <!-- Fix a Value (Corrections stored beside original; allowed on Pending/Flagged/Needs Info/Rejected/On Hold/Waiting) -->
+    {% if corrections or (session.get('role') == 'approver' and doc.status not in ('APPROVED', 'FAILED') and editable_fields) %}
     <div class="card">
       <h2>Fix a Value</h2>
-      <p class="muted mb-1">If a number was read wrong, save a fix here. The original value is kept safely in history, and checks rerun automatically.</p>
+      {% if doc.status in ('REJECTED', 'ON_HOLD', 'AWAITING_SUPPLIER') %}
+      <div class="notice mb-1">
+        This document is currently <strong>{{ doc.status|short_status }}</strong>. Saving a fix below keeps the full past history, reruns all automatic checks, and returns it to review. All issues must still be fixed or resolved before approving payment.
+      </div>
+      {% else %}
+      <p class="muted mb-1">If a value was read wrong, save a fix here. The original value is kept safely in history, and checks rerun automatically.</p>
+      {% endif %}
       {% if corrections %}
       <table class="mb-1">
         <thead><tr><th>Field</th><th>Old</th><th>New</th><th>By</th><th>Reason</th></tr></thead>
@@ -232,12 +242,26 @@
         </tbody>
       </table>
       {% endif %}
-      {% if session.get('role') == 'approver' and not doc.decided_action and doc.status != 'FAILED' %}
+      {% if session.get('role') == 'approver' and doc.status not in ('APPROVED', 'FAILED') and editable_fields %}
       <form class="inline-form" method="post" action="{{ url_for('action_correct_field', doc_id=doc.id) }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div>
-          <label for="field_path">Field</label>
-          <input id="field_path" name="field_path" type="text" placeholder="e.g. total" required>
+          <label id="lbl-edit-field">Field</label>
+          <div class="cselect" data-cselect>
+            <input type="hidden" name="field_path" value="{{ editable_fields[0][0] }}">
+            <button class="cselect-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="lbl-edit-field">
+              <span class="cselect-label">{{ editable_fields[0][1] }}</span>
+              <svg class="cselect-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <ul class="cselect-menu" role="listbox">
+              {% for fkey, flabel in editable_fields %}
+              <li class="cselect-option {% if loop.first %}is-selected{% endif %}" role="option" tabindex="-1" data-value="{{ fkey }}" data-label="{{ flabel }}" aria-selected="{{ 'true' if loop.first else 'false' }}">
+                <span>{{ flabel }}</span>
+                <svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
+              </li>
+              {% endfor %}
+            </ul>
+          </div>
         </div>
         <div>
           <label for="new_value">Correct Value</label>
@@ -245,9 +269,9 @@
         </div>
         <div class="flex-grow-sm">
           <label for="cor_reason">Reason</label>
-          <input class="full-width" id="cor_reason" name="reason" type="text" required>
+          <input class="full-width" id="cor_reason" name="reason" type="text" placeholder="Why are you changing this?" required>
         </div>
-        <button class="btn btn-sm" type="submit">Save &amp; Recheck</button>
+        <button class="btn btn-primary btn-sm" type="submit">Save Fix &amp; Recheck</button>
       </form>
       {% endif %}
     </div>

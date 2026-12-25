@@ -745,6 +745,31 @@ def create_app(
                 raw_out = out_path.read_text(encoding="utf-8", errors="replace")[:4000]
                 output_preview = mask_ibans_in_text(raw_out)
 
+        if doc.get("document_type") == "supplier_letter":
+            editable_fields = [
+                ("supplier_name", "Supplier Name"),
+                ("new_iban", "New IBAN"),
+                ("old_iban", "Old IBAN"),
+                ("effective_date", "Effective Date"),
+            ]
+        elif doc.get("document_type") == "invoice":
+            editable_fields = [
+                ("total", "Total Amount"),
+                ("subtotal", "Subtotal"),
+                ("discount", "Discount"),
+                ("charges", "Charges"),
+                ("vat_amount", "VAT Amount"),
+                ("supplier_name", "Supplier Name"),
+                ("invoice_number", "Invoice Number"),
+                ("invoice_date", "Invoice Date"),
+                ("due_date", "Due Date"),
+                ("currency", "Currency"),
+                ("iban", "IBAN / Bank Account"),
+                ("payment_reference", "Payment Reference"),
+            ]
+        else:
+            editable_fields = []
+
         return render_template(
             "detail.html",
             doc=doc,
@@ -754,6 +779,7 @@ def create_app(
             findings=masked_findings,
             corrections=masked_corrections,
             override_options=override_options,
+            editable_fields=editable_fields,
             selected_field=selected_field,
             preview_page=preview_page,
             has_iban_change_flow=has_iban_change_flow,

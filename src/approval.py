@@ -51,6 +51,13 @@ DECIDED_STATUS_BY_ACTION = {
     "REJECT": "REJECTED",
 }
 
+# Non-paid decided statuses that may be corrected by a human; APPROVED and FAILED stay locked forever.
+EDITABLE_DECIDED_STATUSES = {
+    "REJECTED",
+    "ON_HOLD",
+    "AWAITING_SUPPLIER",
+}
+
 
 class ApprovalError(Exception):
     """Raised when an approval, override, or correction violates safety rules."""
@@ -404,7 +411,14 @@ def correct_field(
     reason: str,
     as_of: date | None = None,
 ) -> dict[str, Any]:
-    """Store a human correction beside the original value and rerun all checks."""
+    """Store a human correction beside the original value and rerun all checks.
+
+    Permitted on reviewable statuses plus non-paid decided statuses (REJECTED, ON_HOLD,
+    AWAITING_SUPPLIER). Already-APPROVED and FAILED documents remain strictly immutable.
+    When correcting a REJECTED/ON_HOLD/AWAITING_SUPPLIER document, prior audit_log history
+    is preserved untouched, the superseded non-payment decision lock is cleared inside the
+    same transaction, and every check must still pass before APPROVE_FOR_PAYMENT is allowed.
+    """
     editor = _assert_not_blank(user, "User (--user)")
     clean_reason = _assert_not_blank(reason, "Correction reason (--reason)")
 
@@ -414,7 +428,12 @@ def correct_field(
         doc = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
         if doc is None:
             raise ApprovalError(f"Document #{doc_id} not found.")
-        if doc["decided_action"] is not None:
+        if doc["status"] == "FAILED":
+            raise ApprovalError(f"Document #{doc_id} is FAILED and cannot be edited.")
+        if doc["status"] == "APPROVED":
+            raise ApprovalError(f"Document #{doc_id} is already APPROVED and locked for payment safety.")
+        reopening_decided = doc["decided_action"] is not None
+        if reopening_decided and doc["status"] not in EDITABLE_DECIDED_STATUSES:
             raise ApprovalError(f"Document #{doc_id} is already decided and final.")
         if not doc["verified_extraction_json"]:
             raise ApprovalError(f"Document #{doc_id} has no extraction to correct.")
@@ -471,6 +490,19 @@ def correct_field(
         )
         proposal = propose_action(extraction, summary)
 
+        # If correcting a non-paid decided doc (REJECTED / ON_HOLD / AWAITING_SUPPLIER),
+        # preserve full immutable audit_log history and release the UNIQUE approval/execution lock.
+        previous_decision_snapshot = None
+        if reopening_decided:
+            previous_decision_snapshot = {
+                "previous_status": doc["status"],
+                "previous_action": doc["decided_action"],
+                "previous_decided_by": doc["decided_by"],
+                "previous_decided_at": doc["decided_at"],
+            }
+            conn.execute("DELETE FROM executions WHERE document_id = ?", (doc_id,))
+            conn.execute("DELETE FROM approvals WHERE document_id = ?", (doc_id,))
+
         inv = extraction.invoice
         conn.execute(
             """
@@ -481,7 +513,8 @@ def correct_field(
                 invoice_number = ?, normalized_invoice_number = ?,
                 invoice_date_iso = ?, due_date_iso = ?, currency = ?, total = ?,
                 extracted_iban_masked = ?, verified_extraction_json = ?, checks_json = ?,
-                matched_supplier_id = ?
+                matched_supplier_id = ?,
+                decided_action = NULL, decided_by = NULL, decided_at = NULL, executed_at = NULL
             WHERE id = ?
             """,
             (
@@ -515,6 +548,13 @@ def correct_field(
                 """,
                 (doc_id, f.code, f.severity, f.category, f.message, f.evidence, f.related_document_id),
             )
+        audit_details: dict[str, Any] = {
+            "field_path": field_path,
+            "original": original_value,
+            "corrected": new_value,
+        }
+        if previous_decision_snapshot is not None:
+            audit_details["reopened_from"] = previous_decision_snapshot
         append_audit(
             conn,
             document_id=doc_id,
@@ -527,7 +567,7 @@ def correct_field(
             override_reason=clean_reason,
             old_status=doc["status"],
             new_status=proposal.status,
-            details={"field_path": field_path, "original": original_value, "corrected": new_value},
+            details=audit_details,
         )
         conn.execute("COMMIT")
         return {
