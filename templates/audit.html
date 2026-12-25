@@ -1,54 +1,150 @@
 {% extends "base.html" %}
-{% block title %}Audit Log — HOPn Document Intake{% endblock %}
+{% block title %}Activity Log — HOPn Document Intake{% endblock %}
 {% block content %}
 <div class="page-title-row">
   <div>
     <h1 class="page-title">Activity Log</h1>
-    <p class="page-subtitle">Read-only history of every check, approval, and action (UTC)</p>
+    <p class="page-subtitle">Read-only history of every check, approval, override, and action (newest first, UTC)</p>
   </div>
 </div>
 
+<!-- Compact KPI strip -->
+<div class="kpi-grid kpi-grid-3">
+  <div class="kpi-card kpi-blue">
+    <div class="kpi-label">Total Events</div>
+    <div class="kpi-value">{{ audit_stats.total }}</div>
+    <div class="kpi-sub">Append-only audit entries</div>
+  </div>
+  <div class="kpi-card kpi-orange">
+    <div class="kpi-label">Human Decisions</div>
+    <div class="kpi-value">{{ audit_stats.decisions }}</div>
+    <div class="kpi-sub">Approvals &amp; overrides</div>
+  </div>
+  <div class="kpi-card kpi-red">
+    <div class="kpi-label">Executions &amp; Failures</div>
+    <div class="kpi-value">{{ audit_stats.executed }} / {{ audit_stats.failed }}</div>
+    <div class="kpi-sub">Succeeded / failed runs</div>
+  </div>
+</div>
+
+<!-- Event group filter bar -->
+<nav class="summary-bar" aria-label="Activity filters">
+  <a class="pill-tab {% if not event_filter %}is-active{% endif %}" href="{{ url_for('audit') }}">
+    All <span class="pill-count">{{ audit_stats.total }}</span>
+  </a>
+  <span class="summary-sep" aria-hidden="true"></span>
+  <a class="pill-tab {% if event_filter == 'checked' %}is-active{% endif %}" href="{{ url_for('audit', event='checked') }}">
+    Checked <span class="pill-count">{{ audit_stats.checked }}</span>
+  </a>
+  <a class="pill-tab {% if event_filter == 'decisions' %}is-active{% endif %}" href="{{ url_for('audit', event='decisions') }}">
+    Decisions <span class="pill-count">{{ audit_stats.decisions }}</span>
+  </a>
+  <a class="pill-tab {% if event_filter == 'executed' %}is-active{% endif %}" href="{{ url_for('audit', event='executed') }}">
+    Executed <span class="pill-count">{{ audit_stats.executed }}</span>
+  </a>
+  <a class="pill-tab {% if event_filter == 'failed' %}is-active{% endif %}" href="{{ url_for('audit', event='failed') }}">
+    Failed <span class="pill-count">{{ audit_stats.failed }}</span>
+  </a>
+</nav>
+
 <div class="card card-flush">
   <div class="card-header">
-    <h2>Entries <span class="muted">({{ entries|length }})</span></h2>
+    <h2>Timeline <span id="audit-count" class="muted">({{ entries|length }})</span></h2>
+    <div class="search-box">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="11" cy="11" r="7"/>
+        <path d="m20 20-3.5-3.5"/>
+      </svg>
+      <input type="text" placeholder="Search event, user, note..." data-live-search="audit-table" aria-label="Search activity log">
+    </div>
   </div>
+
   <div class="table-scroll">
-  {% if not entries %}
-    <p class="muted" style="padding: 2rem 1.25rem; text-align: center; margin: 0;">Audit log is empty.</p>
-  {% else %}
-  <table>
-    <thead>
-      <tr>
-        <th>#</th>
-        <th>Time (UTC)</th>
-        <th>Doc</th>
-        <th>Event</th>
-        <th>Proposal</th>
-        <th>Status Change</th>
-        <th>User</th>
-        <th>Decision</th>
-        <th>Reason / Note</th>
-        <th>Execution</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for e in entries %}
-      <tr>
-        <td class="mono muted tabular">{{ e.id }}</td>
-        <td class="mono muted tabular">{{ e.timestamp }}</td>
-        <td class="mono">{% if e.document_id %}<a href="{{ url_for('document_detail', doc_id=e.document_id) }}">#{{ e.document_id }}</a>{% else %}-{% endif %}</td>
-        <td><span class="badge badge-muted">{{ e.event_type }}</span></td>
-        <td class="mono">{{ e.proposal|short_action if e.proposal else '-' }}</td>
-        <td class="mono muted">{{ (e.old_status|short_status if e.old_status else '-') ~ ' → ' ~ (e.new_status|short_status if e.new_status else '-') }}</td>
-        <td>{{ e.approver_name or '-' }}</td>
-        <td class="mono">{{ e.decision|short_action if e.decision else '-' }}</td>
-        <td>{{ e.override_reason or e.reason or '-' }}</td>
-        <td class="muted">{{ e.execution_result or '-' }}</td>
-      </tr>
-      {% endfor %}
-    </tbody>
-  </table>
-  {% endif %}
+    {% if not entries %}
+      <p class="muted empty-pad">No activity recorded for this filter yet.</p>
+    {% else %}
+    <table id="audit-table">
+      <thead>
+        <tr>
+          <th>Time</th>
+          <th>Doc</th>
+          <th>Event</th>
+          <th>Status Change</th>
+          <th>User</th>
+          <th>Action</th>
+          <th>Note / Result</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for e in entries %}
+        <tr>
+          <td class="tabular nowrap">
+            <span class="activity-time">{{ e.timestamp|short_ts }}</span>
+            <span class="doc-file">Event #{{ e.id }}</span>
+          </td>
+          <td class="nowrap">
+            {% if e.document_id %}
+              <a class="doc-chip" href="{{ url_for('document_detail', doc_id=e.document_id) }}">#{{ e.document_id }} &rarr;</a>
+            {% else %}
+              <span class="muted">-</span>
+            {% endif %}
+          </td>
+          <td class="nowrap">
+            {% if e.group == 'failed' %}
+              <span class="badge badge-bad"><span class="badge-dot" aria-hidden="true"></span>{{ e.event_type|short_event }}</span>
+            {% elif e.event_type == 'APPROVE_PROPOSED' or e.group == 'executed' %}
+              <span class="badge badge-ok"><span class="badge-dot" aria-hidden="true"></span>{{ e.event_type|short_event }}</span>
+            {% elif e.event_type == 'OVERRIDE' %}
+              <span class="badge badge-warn"><span class="badge-dot" aria-hidden="true"></span>{{ e.event_type|short_event }}</span>
+            {% else %}
+              <span class="badge badge-info"><span class="badge-dot" aria-hidden="true"></span>{{ e.event_type|short_event }}</span>
+            {% endif %}
+          </td>
+          <td class="nowrap">
+            <span class="status-flow">
+              <span class="flow-from">{{ e.old_status|short_status if e.old_status else 'New' }}</span>
+              <span class="flow-arrow">&rarr;</span>
+              <span class="flow-to">{{ e.new_status|short_status if e.new_status else '-' }}</span>
+            </span>
+          </td>
+          <td class="nowrap">
+            {% if e.approver_name %}
+              <strong>{{ e.approver_name }}</strong>
+            {% else %}
+              <span class="muted">System</span>
+            {% endif %}
+          </td>
+          <td class="nowrap">
+            {% set act = e.decision or e.proposal %}
+            {% if act == 'APPROVE_FOR_PAYMENT' %}
+              <span class="action-chip is-pay">{{ act|short_action }}</span>
+            {% elif act == 'REJECT' %}
+              <span class="action-chip is-reject">{{ act|short_action }}</span>
+            {% elif act == 'FLAG_AS_SUSPICIOUS' %}
+              <span class="action-chip is-hold">{{ act|short_action }}</span>
+            {% elif act == 'ASK_SUPPLIER' %}
+              <span class="action-chip is-ask">{{ act|short_action }}</span>
+            {% else %}
+              <span class="muted">-</span>
+            {% endif %}
+          </td>
+          <td class="activity-note">
+            {% if e.execution_result %}
+              <div><strong>Result:</strong> {{ e.execution_result }}</div>
+            {% endif %}
+            {% if e.override_reason or e.reason %}
+              <div class="muted">{{ e.override_reason or e.reason }}</div>
+            {% endif %}
+            {% if not e.execution_result and not e.override_reason and not e.reason %}
+              <span class="muted">-</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <p id="search-empty" class="muted empty-pad" hidden>No matching activity entries found.</p>
+    {% endif %}
   </div>
 </div>
 {% endblock %}

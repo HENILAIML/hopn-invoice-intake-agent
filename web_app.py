@@ -442,6 +442,34 @@ def create_app(
             return ReplayExtractor(cfg)
         return GeminiExtractor(cfg)
 
+    @app.template_filter("short_ts")
+    def _short_ts(val: str | None) -> str:
+        """Format an ISO UTC timestamp into a clean human-readable string."""
+        if not val:
+            return "-"
+        s = str(val).replace("T", " ")
+        return s[:16] + " UTC" if len(s) >= 16 else s
+
+    @app.template_filter("short_event")
+    def _short_event(val: str | None) -> str:
+        """Format an audit event type into a short plain-English badge label."""
+        mapping = {
+            "PROPOSED": "Checked",
+            "APPROVE_PROPOSED": "Approved",
+            "OVERRIDE": "Override",
+            "EXECUTED": "Executed",
+            "EXECUTION_FAILED": "Exec Failed",
+            "FINDING_RESOLVED": "Resolved",
+            "CORRECTION": "Corrected",
+            "RECHECK": "Rechecked",
+            "IBAN_CHANGE_REQUESTED": "IBAN Request",
+            "IBAN_CHANGE_VERIFIED": "IBAN Updated",
+            "IBAN_CHANGE_FAILED": "IBAN Failed",
+        }
+        if not val:
+            return "-"
+        return mapping.get(val, val.replace("_", " ").title())
+
     @app.route("/login", methods=["GET", "POST"])
     def login():
         """Authenticate a configured viewer or approver account with rate limiting."""
@@ -460,7 +488,7 @@ def create_app(
                 session.clear()
                 session["user"] = username
                 session["role"] = account["role"]
-                return redirect(url_for("index"))
+                return redirect(url_for("reports"))
 
             _record_login_failure(client_ip, username)
             flash("Invalid username or password.", "error")
@@ -966,11 +994,11 @@ def create_app(
 
         # Status breakdown + exact SVG donut segments (r=42 -> circumference ~263.89)
         status_order = [
-            ("PENDING_APPROVAL", "Pending", "tone-emerald", "#2d7a53"),
-            ("APPROVED", "Approved / Paid", "tone-forest", "#0f5132"),
-            ("FLAGGED", "Flagged", "tone-rust", "#9a3412"),
-            ("NEEDS_CLARIFICATION", "Needs Info", "tone-amber", "#b45309"),
-            ("REJECTED", "Rejected", "tone-stone", "#78716c"),
+            ("PENDING_APPROVAL", "Pending", "tone-orange", "#ea580c"),
+            ("APPROVED", "Approved / Paid", "tone-blue", "#2563eb"),
+            ("FLAGGED", "Flagged", "tone-red", "#dc2626"),
+            ("NEEDS_CLARIFICATION", "Needs Info", "tone-amber", "#d97706"),
+            ("REJECTED", "Rejected", "tone-slate", "#64748b"),
         ]
         total_active = len(active_docs)
         circumference = 263.89
@@ -1087,18 +1115,47 @@ def create_app(
     @app.route("/audit")
     @_require_login
     def audit():
-        """Render the read-only chronological UTC audit log with all IBANs masked."""
-        entries = []
+        """Render the read-only chronological UTC activity log with filters and masked IBANs."""
+        event_filter = (request.args.get("event") or "").strip().lower()
+        all_entries = []
         for e in get_audit_log(cfg.db_path):
-            entries.append(
+            ev = e["event_type"] or ""
+            if ev == "PROPOSED":
+                group = "checked"
+            elif ev in ("APPROVE_PROPOSED", "OVERRIDE"):
+                group = "decisions"
+            elif ev == "EXECUTED":
+                group = "executed"
+            elif "FAIL" in ev:
+                group = "failed"
+            else:
+                group = "other"
+            all_entries.append(
                 {
                     **e,
+                    "group": group,
                     "reason": mask_ibans_in_text(str(e["reason"] or "")),
                     "override_reason": mask_ibans_in_text(str(e["override_reason"] or "")),
                     "execution_result": mask_ibans_in_text(str(e["execution_result"] or "")),
                 }
             )
-        return render_template("audit.html", entries=entries)
+
+        audit_stats = {
+            "total": len(all_entries),
+            "checked": sum(1 for x in all_entries if x["group"] == "checked"),
+            "decisions": sum(1 for x in all_entries if x["group"] == "decisions"),
+            "executed": sum(1 for x in all_entries if x["group"] == "executed"),
+            "failed": sum(1 for x in all_entries if x["group"] == "failed"),
+        }
+        filtered = [x for x in all_entries if not event_filter or x["group"] == event_filter]
+        # Show newest activity first for easier human scanning.
+        filtered.reverse()
+        return render_template(
+            "audit.html",
+            entries=filtered,
+            audit_stats=audit_stats,
+            event_filter=event_filter,
+        )
 
     return app
 

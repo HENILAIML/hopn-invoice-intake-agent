@@ -3,10 +3,8 @@
 {% block content %}
 <div class="page-title-row">
   <div>
-    <div class="gap-row mb-1">
-      <span class="report-badge">Local SQLite Analytics &middot; Not live Power BI</span>
-    </div>
-    <h1 class="page-title">Monthly Report</h1>
+    <span class="report-badge">Local SQLite Analytics &middot; Not live Power BI</span>
+    <h1 class="page-title mt-1">Monthly Report</h1>
     <p class="page-subtitle">Built-in local summary from SQLite (not connected to live Microsoft Power BI)</p>
   </div>
   <div class="toolbar-actions">
@@ -35,6 +33,7 @@
       </div>
     </form>
     <a class="btn btn-primary btn-sm" href="{{ url_for('reports_export_csv') }}">Download CSV</a>
+    <a class="btn btn-sm" href="{{ url_for('index') }}">View Documents &rarr;</a>
   </div>
 </div>
 
@@ -44,62 +43,65 @@
 
 <!-- KPI Strip -->
 <div class="kpi-grid">
-  <div class="kpi-card">
+  <div class="kpi-card kpi-blue">
     <div class="kpi-label">Invoice Total</div>
     <div class="kpi-value">{{ (report.kpis.currency ~ ' ') if report.kpis.currency else '' }}{{ report.kpis.total_spend }}</div>
     <div class="kpi-sub">{{ report.kpis.doc_count }} document(s) in view</div>
   </div>
-  <div class="kpi-card">
+  <div class="kpi-card kpi-indigo">
     <div class="kpi-label">Approved / Paid</div>
     <div class="kpi-value">{{ (report.kpis.currency ~ ' ') if report.kpis.currency else '' }}{{ report.kpis.approved_spend }}</div>
     <div class="kpi-sub">Approved mock payment files</div>
   </div>
-  <div class="kpi-card kpi-amber">
+  <div class="kpi-card kpi-orange">
     <div class="kpi-label">Pending Approval</div>
     <div class="kpi-value">{{ (report.kpis.currency ~ ' ') if report.kpis.currency else '' }}{{ report.kpis.pending_spend }}</div>
     <div class="kpi-sub">Ready for human sign-off</div>
   </div>
-  <div class="kpi-card kpi-rust">
+  <div class="kpi-card kpi-red">
     <div class="kpi-label">Needs Attention</div>
     <div class="kpi-value">{{ report.kpis.attention_count }}</div>
     <div class="kpi-sub">Flagged, needs info, or overdue</div>
   </div>
 </div>
 
-<!-- Advanced Visual Analytics Row (100% pure SVG — zero CDNs, strict CSP safe) -->
+<!-- Visual Analytics Row -->
 <div class="chart-grid">
   <div class="card">
-    <div class="gap-row" style="justify-content: space-between; margin-bottom: 0.35rem;">
-      <h2 style="margin: 0;">Monthly Spend vs Approved</h2>
-      <div class="chart-legend" style="margin: 0;">
-        <span class="legend-item"><span class="legend-dot is-total"></span>Invoice Total</span>
-        <span class="legend-item"><span class="legend-dot is-approved"></span>Approved</span>
+    <div class="chart-header-row">
+      <h2>Monthly Spend vs Approved</h2>
+      <div class="chart-legend">
+        <span class="legend-item"><span class="legend-dot is-blue"></span>Invoice Total</span>
+        <span class="legend-item"><span class="legend-dot is-orange"></span>Approved</span>
       </div>
     </div>
     {% if not report.monthly_rows %}
       <p class="muted">No documents processed yet.</p>
     {% else %}
-    <div class="vbar-chart" role="img" aria-label="Monthly invoice total versus approved spend bar chart">
-      {% for r in report.monthly_rows %}
-      <div class="vbar-col" title="{{ r.label }}: Total {{ r.spend_str }} | Approved {{ r.approved_spend_str }} ({{ r.total_docs }} docs)">
-        <span class="vbar-amount">{{ r.spend_str }}</span>
-        {% set bar_h = r.bar_pct if r.bar_pct > 0 else 4 %}
-        {% set app_h = r.approved_bar_pct if r.approved_bar_pct > 0 else 0 %}
-        <svg class="vbar-svg" viewBox="0 0 68 100" preserveAspectRatio="none" aria-hidden="true">
-          <line x1="0" y1="0" x2="68" y2="0" stroke="#e4e0d5" stroke-width="0.8" />
-          <line x1="0" y1="50" x2="68" y2="50" stroke="#efede7" stroke-width="0.8" stroke-dasharray="2 2" />
-          <rect x="6" y="0" width="24" height="100" rx="5" fill="#f2f0ea" />
-          <rect class="svg-bar-y" x="6" y="{{ 100 - bar_h }}" width="24" height="{{ bar_h }}" rx="5" fill="#0f5132" />
-          <rect x="38" y="0" width="24" height="100" rx="5" fill="#f2f0ea" />
-          {% if app_h > 0 %}
-          <rect class="svg-bar-y" x="38" y="{{ 100 - app_h }}" width="24" height="{{ app_h }}" rx="5" fill="#b45309" />
-          {% endif %}
-        </svg>
-        <span class="vbar-label">{{ r.label }}</span>
+    <div class="bar-chart-shell" role="img" aria-label="Monthly invoice total versus approved spend bar chart">
+      <div class="bar-gridlines" aria-hidden="true">
+        <span></span><span></span><span></span><span></span><span></span>
       </div>
-      {% endfor %}
+      <div class="bar-cols">
+        {% for r in report.monthly_rows %}
+        <div class="bar-col" title="{{ r.label }}: Total {{ r.spend_str }} | Approved {{ r.approved_spend_str }} ({{ r.total_docs }} docs)">
+          <span class="bar-value">{{ r.spend_str }}</span>
+          <div class="bar-pair">
+            <div class="bar-track-v">
+              <div class="bar-fill-v is-blue h-pct-{{ r.bar_pct if r.bar_pct > 0 else 3 }}"></div>
+            </div>
+            <div class="bar-track-v">
+              {% if r.approved_bar_pct > 0 %}
+              <div class="bar-fill-v is-orange h-pct-{{ r.approved_bar_pct }}"></div>
+              {% endif %}
+            </div>
+          </div>
+          <span class="bar-month">{{ r.label }}</span>
+        </div>
+        {% endfor %}
+      </div>
     </div>
-    <p class="muted mt-1" style="margin-bottom: 0;">Hover any month for total spend, approved amount, and document count.</p>
+    <p class="muted mt-1 mb-0">Hover any month for exact spend, approved total, and document count.</p>
     {% endif %}
   </div>
 
@@ -107,14 +109,14 @@
     <h2>Status Distribution</h2>
     <div class="donut-wrap">
       <svg class="donut-svg" viewBox="0 0 120 120" role="img" aria-label="Document status distribution donut chart">
-        <circle cx="60" cy="60" r="42" fill="none" stroke="#f2f0ea" stroke-width="15" />
+        <circle cx="60" cy="60" r="42" fill="none" stroke="#f1f5f9" stroke-width="14" />
         {% for seg in report.donut_segments %}
         <circle
           class="donut-seg"
           cx="60" cy="60" r="42"
           fill="none"
           stroke="{{ seg.color }}"
-          stroke-width="15"
+          stroke-width="14"
           stroke-dasharray="{{ seg.dasharray }}"
           stroke-dashoffset="{{ seg.dashoffset }}"
           transform="rotate(-90 60 60)"
@@ -123,7 +125,7 @@
         </circle>
         {% endfor %}
         <text x="60" y="57" text-anchor="middle" class="donut-center-num">{{ report.kpis.doc_count }}</text>
-        <text x="60" y="71" text-anchor="middle" class="donut-center-lbl">Documents</text>
+        <text x="60" y="72" text-anchor="middle" class="donut-center-lbl">Documents</text>
       </svg>
 
       <div class="hbar-list">
@@ -133,12 +135,9 @@
             <span class="hbar-name">{{ s.label }}</span>
             <span class="hbar-val">{{ s.count }} ({{ s.pct }}%)</span>
           </div>
-          <svg class="hbar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true">
-            <rect x="0" y="0" width="100" height="8" rx="4" fill="#f2f0ea" />
-            {% if s.pct > 0 %}
-            <rect class="svg-bar-x" x="0" y="0" width="{{ s.pct }}" height="8" rx="4" fill="{{ s.color }}" />
-            {% endif %}
-          </svg>
+          <div class="hbar-track">
+            <div class="hbar-fill {{ s.tone }} w-pct-{{ s.pct }}"></div>
+          </div>
         </div>
         {% endfor %}
       </div>
@@ -149,12 +148,9 @@
         <span class="hbar-name">Clean / Ready Rate</span>
         <span class="hbar-val">{{ report.kpis.ready_count }}/{{ report.kpis.doc_count }} ({{ report.kpis.ready_pct }}%)</span>
       </div>
-      <svg class="hbar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true">
-        <rect x="0" y="0" width="100" height="8" rx="4" fill="#f2f0ea" />
-        {% if report.kpis.ready_pct > 0 %}
-        <rect class="svg-bar-x" x="0" y="0" width="{{ report.kpis.ready_pct }}" height="8" rx="4" fill="#0f5132" />
-        {% endif %}
-      </svg>
+      <div class="hbar-track is-thick">
+        <div class="hbar-fill tone-blue w-pct-{{ report.kpis.ready_pct }}"></div>
+      </div>
     </div>
   </div>
 </div>
@@ -171,18 +167,16 @@
       <div class="hbar-meta">
         <span class="hbar-name">
           <span class="sup-rank">{{ sup.rank }}</span>{{ sup.supplier }}
-          {% if sup.flagged %}<span class="badge badge-bad" style="margin-left: 0.4rem;">{{ sup.flagged }} flagged</span>{% endif %}
+          {% if sup.flagged %}<span class="badge badge-bad ml-xs">{{ sup.flagged }} flagged</span>{% endif %}
         </span>
         <span class="hbar-val">
           {{ (report.kpis.currency ~ ' ') if report.kpis.currency else '' }}{{ sup.spend_str }}
           &middot; {{ sup.share_pct }}% share &middot; {{ sup.count }} doc(s)
         </span>
       </div>
-      {% set sup_w = sup.bar_pct if sup.bar_pct > 0 else 4 %}
-      <svg class="hbar-svg" viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true">
-        <rect x="0" y="0" width="100" height="8" rx="4" fill="#f2f0ea" />
-        <rect class="svg-bar-x" x="0" y="0" width="{{ sup_w }}" height="8" rx="4" fill="#0f5132" />
-      </svg>
+      <div class="hbar-track is-thick">
+        <div class="hbar-fill {{ 'tone-blue' if loop.first else 'tone-orange' }} w-pct-{{ sup.bar_pct if sup.bar_pct > 0 else 2 }}"></div>
+      </div>
     </div>
     {% endfor %}
   </div>
@@ -197,7 +191,7 @@
   </div>
   <div class="table-scroll">
     {% if not report.monthly_rows %}
-      <p class="muted" style="padding: 1.5rem;">No monthly records yet.</p>
+      <p class="muted empty-pad">No monthly records yet.</p>
     {% else %}
     <table>
       <thead>

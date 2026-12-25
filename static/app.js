@@ -119,7 +119,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!table) return;
     const rows = Array.from(table.querySelectorAll("tbody tr"));
     const emptyEl = document.getElementById("search-empty");
-    const countEl = document.getElementById("docs-count");
+    const countEl = document.getElementById("docs-count") || document.getElementById("audit-count");
 
     input.addEventListener("input", () => {
       const q = input.value.trim().toLowerCase();
