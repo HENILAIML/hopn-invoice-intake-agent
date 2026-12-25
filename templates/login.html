@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Sign In — HOPn Document Intake{% endblock %}
+{% block content %}
+<div class="card login-card">
+  <h2>Sign in to Review Queue</h2>
+  <p class="muted mb-1">Local review UI (127.0.0.1 only, debug off). Not for public or production hosting.</p>
+  {% if not configured %}
+  <div class="notice">
+    No login hashes configured. Set <code>WEB_APPROVER_PASSWORD_HASH</code> (and/or <code>WEB_VIEWER_PASSWORD_HASH</code>)
+    generated with <code>python web_app.py --hash-password</code>.
+  </div>
+  {% endif %}
+  <form method="post" action="{{ url_for('login') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div class="mb-1">
+      <label for="username">Username</label>
+      <input class="full-width" id="username" name="username" type="text" required autocomplete="username">
+    </div>
+    <div class="mb-1">
+      <label for="password">Password</label>
+      <input class="full-width" id="password" name="password" type="password" required autocomplete="current-password">
+    </div>
+    <button class="btn btn-primary full-width" type="submit">Sign in</button>
+  </form>
+</div>
+{% endblock %}

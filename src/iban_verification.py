@@ -135,7 +135,12 @@ def create_iban_change_challenge(
             raise IbanVerificationError(f"Trusted supplier {supplier_name!r} not found.")
 
         contact_channel, trusted_contact = _pick_trusted_contact(sup, preferred_channel=channel)
-        old_masked = mask_iban(sup["trusted_iban"]) if sup["trusted_iban"] else "(none)"
+        current_trusted = normalize_iban(sup["trusted_iban"])
+        if current_trusted and norm_new == current_trusted:
+            raise IbanVerificationError(
+                f"Refused: new IBAN ({new_masked}) is identical to the current trusted IBAN for {sup['name']}."
+            )
+        old_masked = mask_iban(current_trusted) if current_trusted else "(none)"
 
         cur = conn.execute(
             """
@@ -338,5 +343,29 @@ def verify_iban_change_challenge(
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
+    finally:
+        conn.close()
+
+
+def get_iban_challenge(db_path: Path, challenge_id: int) -> dict[str, Any] | None:
+    """Return safe display metadata for one OTP challenge (never exposes hash, salt, or raw IBAN)."""
+    conn = connect(db_path)
+    try:
+        row = conn.execute(
+            """
+            SELECT id, supplier_name, old_iban_masked, new_iban_masked,
+                   contact_channel, trusted_contact, attempts, max_attempts,
+                   status, requested_by, verified_by, note, demo_mode,
+                   created_at, expires_at, verified_at
+            FROM iban_change_challenges
+            WHERE id = ?
+            """,
+            (challenge_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        data = dict(row)
+        data["remaining_attempts"] = max(0, int(data["max_attempts"]) - int(data["attempts"]))
+        return data
     finally:
         conn.close()

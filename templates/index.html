@@ -1,0 +1,117 @@
+{% extends "base.html" %}
+{% block title %}Documents — HOPn Document Intake{% endblock %}
+{% block content %}
+<div class="stats">
+  <div class="stat"><div class="stat-label">Total</div><div class="stat-value">{{ counts.total }}</div></div>
+  <div class="stat"><div class="stat-label">Pending Approval</div><div class="stat-value">{{ counts.PENDING_APPROVAL }}</div></div>
+  <div class="stat"><div class="stat-label">Flagged</div><div class="stat-value">{{ counts.FLAGGED }}</div></div>
+  <div class="stat"><div class="stat-label">Needs Clarification</div><div class="stat-value">{{ counts.NEEDS_CLARIFICATION }}</div></div>
+  <div class="stat"><div class="stat-label">Decided</div><div class="stat-value">{{ counts.DECIDED }}</div></div>
+</div>
+
+<div class="card">
+  <h2>Filter Documents</h2>
+  <form class="filter-row" method="get" action="{{ url_for('index') }}">
+    <div>
+      <label for="status">Status</label>
+      <select id="status" name="status">
+        <option value="">All statuses</option>
+        {% for st in statuses %}
+          <option value="{{ st }}" {% if st == status_filter %}selected{% endif %}>{{ st }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div>
+      <label for="type">Type</label>
+      <select id="type" name="type">
+        <option value="">All types</option>
+        {% for tp in doc_types %}
+          <option value="{{ tp }}" {% if tp == type_filter %}selected{% endif %}>{{ tp }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div>
+      <label for="supplier">Supplier</label>
+      <select id="supplier" name="supplier">
+        <option value="">All suppliers</option>
+        {% for sup in suppliers %}
+          <option value="{{ sup }}" {% if sup == supplier_filter %}selected{% endif %}>{{ sup }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <button class="btn btn-primary" type="submit">Apply Filters</button>
+    <a class="btn" href="{{ url_for('index') }}">Reset</a>
+  </form>
+</div>
+
+{% if session.get('role') == 'approver' %}
+<div class="card">
+  <h2>Upload One PDF</h2>
+  <form class="filter-row" method="post" action="{{ url_for('upload') }}" enctype="multipart/form-data">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div>
+      <label for="pdf_file">PDF File (single file, max 20 MB)</label>
+      <input id="pdf_file" name="pdf_file" type="file" accept=".pdf,application/pdf" required>
+    </div>
+    <div>
+      <label for="as_of">As-of Date (optional)</label>
+      <input id="as_of" name="as_of" type="date">
+    </div>
+    <button class="btn btn-primary" type="submit">Process PDF</button>
+  </form>
+</div>
+{% endif %}
+
+<div class="card table-scroll">
+  <h2>Documents ({{ docs|length }})</h2>
+  {% if not docs %}
+    <p class="muted">No documents match the current filters.</p>
+  {% else %}
+  <table>
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>File</th>
+        <th>Type</th>
+        <th>Supplier</th>
+        <th>Total</th>
+        <th>Status</th>
+        <th>Proposed Action</th>
+        <th>Confidence</th>
+        <th>Decided</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for d in docs %}
+      <tr>
+        <td class="mono">#{{ d.id }}</td>
+        <td>{{ d.filename }}</td>
+        <td>{{ d.document_type or '-' }}</td>
+        <td>{{ d.supplier_name or '-' }}</td>
+        <td class="mono">{{ (d.currency or '') ~ ' ' ~ (d.total or '-') }}</td>
+        <td>
+          {% if d.status in ('PENDING_APPROVAL', 'APPROVED') %}
+            <span class="badge badge-ok">{{ d.status }}</span>
+          {% elif d.status in ('FLAGGED', 'REJECTED', 'FAILED') %}
+            <span class="badge badge-bad">{{ d.status }}</span>
+          {% elif d.status == 'NEEDS_CLARIFICATION' %}
+            <span class="badge badge-warn">{{ d.status }}</span>
+          {% else %}
+            <span class="badge badge-info">{{ d.status }}</span>
+          {% endif %}
+          {% if d.overdue %}
+            <span class="badge badge-warn" title="Label only — does not block payment">OVERDUE {{ d.overdue_days }}d</span>
+          {% endif %}
+        </td>
+        <td class="mono">{{ d.proposed_action or '-' }}</td>
+        <td>{{ d.confidence or '-' }}</td>
+        <td class="mono">{{ d.decided_action or '-' }}</td>
+        <td><a class="btn btn-sm" href="{{ url_for('document_detail', doc_id=d.id) }}">Review</a></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>
+{% endblock %}

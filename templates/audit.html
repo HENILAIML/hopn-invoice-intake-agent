@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}Audit Log — HOPn Document Intake{% endblock %}
+{% block content %}
+<div class="card table-scroll">
+  <h2>Append-Only Audit Log (UTC)</h2>
+  {% if not entries %}
+    <p class="muted">Audit log is empty.</p>
+  {% else %}
+  <table>
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>Timestamp (UTC)</th>
+        <th>Doc</th>
+        <th>Event</th>
+        <th>Proposal</th>
+        <th>Confidence</th>
+        <th>Status Change</th>
+        <th>User</th>
+        <th>Decision</th>
+        <th>Reason / Note</th>
+        <th>Execution</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for e in entries %}
+      <tr>
+        <td class="mono">#{{ e.id }}</td>
+        <td class="mono">{{ e.timestamp }}</td>
+        <td class="mono">{% if e.document_id %}<a href="{{ url_for('document_detail', doc_id=e.document_id) }}">#{{ e.document_id }}</a>{% else %}-{% endif %}</td>
+        <td class="mono">{{ e.event_type }}</td>
+        <td class="mono">{{ e.proposal or '-' }}</td>
+        <td>{{ e.confidence or '-' }}</td>
+        <td class="mono">{{ (e.old_status or '-') ~ ' -> ' ~ (e.new_status or '-') }}</td>
+        <td>{{ e.approver_name or '-' }}</td>
+        <td class="mono">{{ e.decision or '-' }}</td>
+        <td>{{ e.override_reason or e.reason or '-' }}</td>
+        <td>{{ e.execution_result or '-' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>
+{% endblock %}

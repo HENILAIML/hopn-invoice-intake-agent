@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% block title %}Two-Step IBAN Change — Document #{{ doc.id }}{% endblock %}
+{% block content %}
+<div class="mb-1"><a href="{{ url_for('document_detail', doc_id=doc.id) }}">&larr; Back to Document #{{ doc.id }}</a></div>
+
+<div class="card">
+  <h2>Two-Step Trusted-IBAN Verification (Document #{{ doc.id }})</h2>
+  <p class="muted mb-1">
+    The new IBAN is taken strictly from this document's verified field
+    (<span class="mono">{{ iban_field_label or 'none' }}</span>) and cannot be typed manually.
+    Demo OTP mode is <strong>{% if demo_otp_mode %}ON (Demo only, no SMS is sent){% else %}OFF (default){% endif %}</strong>.
+  </p>
+
+  <div class="kv-grid mb-1">
+    <div class="kv-key">Supplier</div><div>{{ supplier_name or '-' }}</div>
+    <div class="kv-key">Current Trusted IBAN</div><div class="mono">{{ old_iban_masked }}</div>
+    <div class="kv-key">Proposed New IBAN</div><div class="mono">{{ new_iban_masked }}</div>
+    <div class="kv-key">Trusted Phone</div><div class="mono">{{ matched_sup.phone if matched_sup and matched_sup.phone else '(none stored)' }}</div>
+    <div class="kv-key">Trusted Email</div><div class="mono">{{ matched_sup.email if matched_sup and matched_sup.email else '(none stored)' }}</div>
+  </div>
+
+  {% if not demo_otp_mode %}
+    <div class="notice">
+      Demo OTP mode is OFF by default. Set <code>DEMO_OTP_MODE=true</code> explicitly to test the local
+      confirmation screen (Demo only, no SMS is sent).
+    </div>
+  {% endif %}
+
+  {% if not verified_iban_present %}
+    <div class="notice">This document has no verified extracted IBAN to propose.</div>
+  {% else %}
+    <form method="post" action="{{ url_for('iban_change', doc_id=doc.id) }}" class="mt-1">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="step" value="request">
+      <div class="inline-form">
+        <div>
+          <label for="channel">Trusted Contact Channel</label>
+          <select id="channel" name="channel">
+            <option value="phone">Trusted phone</option>
+            <option value="email">Trusted email</option>
+          </select>
+        </div>
+        <div style="flex: 1; min-width: 240px;">
+          <label for="note">Out-of-Band Confirmation Note (required)</label>
+          <input class="full-width" id="note" name="note" type="text" placeholder="Called known contact to confirm bank change" required>
+        </div>
+        <button class="btn btn-primary" type="submit">Step 1: Request OTP Challenge</button>
+      </div>
+    </form>
+  {% endif %}
+</div>
+
+{% if active_challenge %}
+<div class="card">
+  <h2>Step 2: Confirm Challenge #{{ active_challenge.id }}</h2>
+  <div class="kv-grid mb-1">
+    <div class="kv-key">Challenge ID</div><div class="mono">#{{ active_challenge.id }}</div>
+    <div class="kv-key">Status</div><div><span class="badge {% if active_challenge.status == 'VERIFIED' %}badge-ok{% elif active_challenge.status in ('LOCKED', 'EXPIRED') %}badge-bad{% else %}badge-warn{% endif %}">{{ active_challenge.status }}</span></div>
+    <div class="kv-key">Supplier</div><div>{{ active_challenge.supplier_name }}</div>
+    <div class="kv-key">Old IBAN</div><div class="mono">{{ active_challenge.old_iban_masked }}</div>
+    <div class="kv-key">New IBAN</div><div class="mono">{{ active_challenge.new_iban_masked }}</div>
+    <div class="kv-key">Contact Used</div><div class="mono">{{ active_challenge.trusted_contact }} ({{ active_challenge.contact_channel }})</div>
+    <div class="kv-key">Expires At (UTC)</div><div class="mono">{{ active_challenge.expires_at }}</div>
+    <div class="kv-key">Remaining Attempts</div><div class="mono">{{ active_challenge.remaining_attempts }} / {{ active_challenge.max_attempts }}</div>
+  </div>
+
+  {% if demo_code %}
+    <div class="notice">
+      <strong>Demo only, no SMS is sent.</strong> Local demo OTP:
+      <span class="demo-code">{{ demo_code }}</span>
+    </div>
+  {% endif %}
+
+  {% if active_challenge.status == 'PENDING' %}
+    <form class="inline-form mt-1" method="post" action="{{ url_for('iban_change', doc_id=doc.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="step" value="verify">
+      <input type="hidden" name="challenge_id" value="{{ active_challenge.id }}">
+      <div>
+        <label for="otp">6-Digit OTP</label>
+        <input id="otp" name="otp" type="text" inputmode="numeric" required placeholder="000000">
+      </div>
+      <button class="btn btn-primary" type="submit">Step 2: Verify OTP &amp; Update Trusted IBAN</button>
+    </form>
+  {% endif %}
+</div>
+{% endif %}
+{% endblock %}

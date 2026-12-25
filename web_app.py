@@ -1,0 +1,842 @@
+"""Secure local Flask review UI for HOPn Document Intake Agent (Tier 2).
+
+What it does:
+- Serves a login-protected, role-gated review UI on 127.0.0.1 (debug=False).
+- Lets viewers inspect documents, masked evidence, checks, findings, redacted PDF
+  page previews with field bounding-box highlights, and the append-only audit log.
+- Lets approvers upload one PDF at a time, resolve non-IBAN-mismatch findings,
+  record corrections beside originals, recheck documents, approve/override actions,
+  retry FAILED executions, and run the document-linked two-step OTP IBAN change flow.
+
+What it does NOT do:
+- Does NOT write directly to SQLite (every mutation delegates to src/ pipeline modules).
+- Does NOT allow typing a new IBAN manually in the change form (always read from the
+  document's verified extracted field).
+- Does NOT bypass CSRF, role checks, demo-OTP default-off guard, or backend approval rules.
+- Does NOT send real SMS/email OTPs and is NOT production-ready (local assessment UI only).
+
+Important safety limits:
+- Login rate limiting is in-memory per process (resets on restart).
+- PDF previews hide any page containing raster images or any text that remains IBAN-shaped
+  after redaction.
+- Never run with debug=True or bind publicly without a proper production WSGI stack, HTTPS,
+  and real identity provider.
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import logging
+import os
+import re
+import secrets
+import tempfile
+import time
+import uuid
+from datetime import date
+from functools import wraps
+from pathlib import Path
+from typing import Any, Callable
+
+import fitz
+from flask import (
+    Flask,
+    Response,
+    abort,
+    flash,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
+from flask_wtf.csrf import CSRFProtect
+from werkzeug.security import check_password_hash, generate_password_hash
+
+from src.approval import (
+    ALLOWED_ACTIONS,
+    ApprovalError,
+    approve_document,
+    correct_field,
+    override_document,
+    recheck_document,
+    resolve_finding,
+)
+from src.checks import mask_iban, mask_ibans_in_text, normalize_iban
+from src.config import PROJECT_ROOT, Settings, redact_secrets
+from src.db import (
+    get_audit_log,
+    get_document,
+    get_trusted_suppliers,
+    init_db,
+    list_documents,
+    seed_trusted_suppliers,
+)
+from src.executor import ExecutionFailedError, ExecutionRefusedError, retry_execution
+from src.extractor import GeminiExtractor, ReplayExtractor
+from src.iban_verification import (
+    IbanVerificationError,
+    create_iban_change_challenge,
+    get_iban_challenge,
+    verify_iban_change_challenge,
+)
+from src.mongo_logger import MongoRunLogger
+from src.pipeline import process_document
+
+logger = logging.getLogger(__name__)
+
+_IBAN_ANY_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:[ \u00a0]?[A-Z0-9]{4}){2,7}(?:[ \u00a0]?[A-Z0-9]{1,4})?\b")
+_MAX_LOGIN_FAILURES = 5
+_LOGIN_WINDOW_SECONDS = 300
+_EXPECTED_FILE = PROJECT_ROOT / "documents" / "samples" / "expected_results.json"
+
+
+def _load_users_from_env() -> dict[str, dict[str, str]]:
+    """Load login accounts from environment variable password hashes (never plaintext in code)."""
+    users: dict[str, dict[str, str]] = {}
+    app_user = os.getenv("WEB_APPROVER_USER", "approver").strip() or "approver"
+    app_hash = os.getenv("WEB_APPROVER_PASSWORD_HASH", "").strip()
+    if app_hash:
+        users[app_user] = {"password_hash": app_hash, "role": "approver"}
+
+    view_user = os.getenv("WEB_VIEWER_USER", "viewer").strip() or "viewer"
+    view_hash = os.getenv("WEB_VIEWER_PASSWORD_HASH", "").strip()
+    if view_hash:
+        users[view_user] = {"password_hash": view_hash, "role": "viewer"}
+    return users
+
+
+def _seed_defaults_if_present(db_path: Path) -> None:
+    """Initialize SQLite schema and idempotently seed fictional suppliers if available."""
+    init_db(db_path)
+    if _EXPECTED_FILE.exists():
+        data = json.loads(_EXPECTED_FILE.read_text(encoding="utf-8"))
+        suppliers = data.get("trusted_suppliers", [])
+        if suppliers:
+            seed_trusted_suppliers(db_path, suppliers)
+
+
+def _extract_verified_iban_from_doc(doc: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
+    """Return (supplier_name, verified_iban_value, field_label) from a document's verified extraction.
+
+    Returns (supplier_name, None, None) if no verified extracted IBAN exists. Never accepts user input.
+    """
+    ext_raw = doc.get("verified_extraction_json")
+    if not ext_raw:
+        return doc.get("supplier_name"), None, None
+    ext = json.loads(ext_raw)
+    if ext.get("document_type") == "supplier_letter":
+        sec = ext.get("bank_change_letter") or {}
+        fld = sec.get("new_iban") or {}
+        sup = (sec.get("supplier_name") or {}).get("value") or doc.get("supplier_name")
+        if fld.get("verified") and fld.get("value"):
+            return sup, str(fld["value"]), "bank_change_letter.new_iban"
+        return sup, None, None
+    if ext.get("document_type") == "invoice":
+        sec = ext.get("invoice") or {}
+        fld = sec.get("iban") or {}
+        sup = (sec.get("supplier_name") or {}).get("value") or doc.get("supplier_name")
+        if fld.get("verified") and fld.get("value"):
+            return sup, str(fld["value"]), "invoice.iban"
+        return sup, None, None
+    return doc.get("supplier_name"), None, None
+
+
+def _collect_field_map(ext: dict[str, Any]) -> list[dict[str, Any]]:
+    """Flatten top-level and line-item extracted fields with masked display values and quotes."""
+    rows: list[dict[str, Any]] = []
+    sec = ext.get("invoice") or ext.get("bank_change_letter") or {}
+    for key, val in sec.items():
+        if key == "line_items" and isinstance(val, list):
+            for idx, item in enumerate(val, start=1):
+                if not isinstance(item, dict):
+                    continue
+                for lk, lval in item.items():
+                    if isinstance(lval, dict) and lval.get("value") is not None:
+                        rows.append(
+                            {
+                                "key": f"line_items.{idx}.{lk}",
+                                "label": f"Line {idx} {lk}",
+                                "value": mask_ibans_in_text(str(lval["value"])),
+                                "evidence": mask_ibans_in_text(str(lval.get("evidence") or "")),
+                                "page": lval.get("page"),
+                                "location": lval.get("location"),
+                                "verified": bool(lval.get("verified")),
+                                "uncertain": bool(lval.get("uncertain")),
+                                "note": mask_ibans_in_text(str(lval.get("verification_note") or lval.get("uncertainty_reason") or "")),
+                                "is_iban": "iban" in lk.lower(),
+                            }
+                        )
+            continue
+        if isinstance(val, dict) and val.get("value") is not None:
+            is_iban = "iban" in key.lower()
+            rows.append(
+                {
+                    "key": key,
+                    "label": key,
+                    "value": mask_iban(str(val["value"])) if is_iban else mask_ibans_in_text(str(val["value"])),
+                    "evidence": mask_ibans_in_text(str(val.get("evidence") or "")),
+                    "page": val.get("page"),
+                    "location": val.get("location"),
+                    "verified": bool(val.get("verified")),
+                    "uncertain": bool(val.get("uncertain")),
+                    "note": mask_ibans_in_text(str(val.get("verification_note") or val.get("uncertainty_reason") or "")),
+                    "is_iban": is_iban,
+                }
+            )
+    return rows
+
+
+def _find_highlight_box(ext: dict[str, Any], field_key: str, page_num: int) -> tuple[list[float] | None, bool]:
+    """Return (bbox, is_iban_field) for a field key on the requested page, if available."""
+    if not field_key:
+        return None, False
+    sec = ext.get("invoice") or ext.get("bank_change_letter") or {}
+    if field_key.startswith("line_items."):
+        parts = field_key.split(".")
+        if len(parts) == 3 and parts[1].isdigit():
+            idx = int(parts[1]) - 1
+            items = sec.get("line_items") or []
+            if 0 <= idx < len(items):
+                fld = items[idx].get(parts[2])
+                if isinstance(fld, dict) and fld.get("page") == page_num:
+                    return fld.get("location"), "iban" in parts[2].lower()
+        return None, False
+    fld = sec.get(field_key)
+    if isinstance(fld, dict) and fld.get("page") == page_num:
+        return fld.get("location"), "iban" in field_key.lower()
+    return None, False
+
+
+def _render_redacted_preview_png(
+    pdf_path: Path,
+    *,
+    page_num: int,
+    known_ibans: list[str],
+    highlight_box: list[float] | None = None,
+    highlight_is_iban: bool = False,
+) -> bytes:
+    """Render one PDF page to PNG with all IBAN text permanently blacked out in memory.
+
+    Refuses (raises ValueError) if the page contains raster images (cannot guarantee text
+    redaction) or if any IBAN-shaped text remains extractable after applying redactions.
+    Never modifies the original PDF on disk.
+    """
+    if not pdf_path.exists():
+        raise ValueError("Source PDF file is not available for preview.")
+
+    doc = fitz.open(str(pdf_path))
+    try:
+        if doc.needs_pass or page_num < 1 or page_num > doc.page_count:
+            raise ValueError("Requested PDF page cannot be previewed.")
+        page = doc[page_num - 1]
+
+        # Fail closed on raster images because embedded image text cannot be safely redacted here.
+        if page.get_images():
+            raise ValueError("Preview hidden: page contains embedded images that cannot be reliably redacted.")
+
+        page_text = page.get_text("text") or ""
+        targets: set[str] = set()
+        for raw in known_ibans:
+            norm = normalize_iban(raw)
+            if norm:
+                targets.add(norm)
+        for match in _IBAN_ANY_RE.findall(page_text):
+            compact = normalize_iban(match)
+            if 15 <= len(compact) <= 34 and sum(ch.isdigit() for ch in compact) >= 8:
+                targets.add(match)
+                targets.add(compact)
+
+        # Redact every matching IBAN span with solid black fill.
+        for target in targets:
+            for rect in page.search_for(target):
+                page.add_redact_annot(rect, fill=(0, 0, 0))
+            # Also match 4-char space-grouped representation if compact form wasn't matched verbatim.
+            if " " not in target and len(target) >= 15:
+                grouped = " ".join(target[i : i + 4] for i in range(0, len(target), 4))
+                for rect in page.search_for(grouped):
+                    page.add_redact_annot(rect, fill=(0, 0, 0))
+
+        # Apply redactions so redacted text is physically removed from the PDF content stream.
+        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_REMOVE)
+
+        # Post-redaction verification: fail closed if any known or IBAN-shaped text survives.
+        after_text = page.get_text("text") or ""
+        compact_after = re.sub(r"[\s\u00a0]+", "", after_text).upper()
+        for raw in known_ibans:
+            norm = normalize_iban(raw)
+            if norm and norm in compact_after:
+                raise ValueError("Preview hidden: IBAN could not be reliably redacted on this page.")
+        for match in _IBAN_ANY_RE.findall(after_text):
+            compact = normalize_iban(match)
+            if 15 <= len(compact) <= 34 and sum(ch.isdigit() for ch in compact) >= 8:
+                raise ValueError("Preview hidden: IBAN-shaped text remained after redaction.")
+
+        # Draw highlight rectangle AFTER redaction, never highlighting an IBAN field itself.
+        if highlight_box and len(highlight_box) == 4 and not highlight_is_iban:
+            rect = fitz.Rect(*highlight_box)
+            page.draw_rect(rect, color=(0.85, 0.45, 0.0), width=1.8)
+
+        pix = page.get_pixmap(dpi=130)
+        return pix.tobytes("png")
+    finally:
+        doc.close()
+
+
+def _safe_error_text(exc: Exception, settings: Settings) -> str:
+    """Redact both secrets and full IBANs from any error shown in the browser."""
+    return mask_ibans_in_text(redact_secrets(str(exc), settings))
+
+
+def create_app(
+    *,
+    settings: Settings | None = None,
+    users: dict[str, dict[str, str]] | None = None,
+    extractor_factory: Callable[[Settings], Any] | None = None,
+    secret_key: str | None = None,
+    upload_replay_default: bool = True,
+) -> Flask:
+    """Create and configure the Flask review app without performing any SQL writes directly.
+
+    Accepts optional settings/users/extractor_factory overrides solely for isolated tests.
+    """
+    cfg = settings or Settings.from_env()
+    _seed_defaults_if_present(cfg.db_path)
+
+    app = Flask(
+        __name__,
+        template_folder=str(PROJECT_ROOT / "templates"),
+        static_folder=str(PROJECT_ROOT / "static"),
+    )
+    resolved_secret = secret_key or os.getenv("FLASK_SECRET_KEY", "").strip()
+    if not resolved_secret:
+        resolved_secret = secrets.token_hex(32)
+        logger.warning("FLASK_SECRET_KEY not set; using ephemeral local dev key.")
+
+    app.config.update(
+        SECRET_KEY=resolved_secret,
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        MAX_CONTENT_LENGTH=cfg.max_pdf_bytes,
+        WTF_CSRF_ENABLED=True,
+        WTF_CSRF_TIME_LIMIT=3600,
+    )
+    CSRFProtect(app)
+
+    configured_users = users if users is not None else _load_users_from_env()
+    login_failures: dict[tuple[str, str], list[float]] = {}
+    upload_dir = Path(tempfile.gettempdir()) / "hopn_ui_uploads"
+
+    @app.after_request
+    def _security_headers(response: Response) -> Response:
+        """Attach baseline browser hardening headers (no inline script/CDN allowances)."""
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "same-origin"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; img-src 'self' data:; style-src 'self'; form-action 'self'; frame-ancestors 'none'"
+        )
+        return response
+
+    def _is_rate_limited(client_ip: str, username: str) -> bool:
+        """Check whether recent failed logins exceed the in-memory lockout threshold."""
+        key = (client_ip, username.lower())
+        now = time.monotonic()
+        recent = [t for t in login_failures.get(key, []) if now - t < _LOGIN_WINDOW_SECONDS]
+        login_failures[key] = recent
+        return len(recent) >= _MAX_LOGIN_FAILURES
+
+    def _record_login_failure(client_ip: str, username: str) -> None:
+        """Record one failed login timestamp for rate limiting."""
+        key = (client_ip, username.lower())
+        login_failures.setdefault(key, []).append(time.monotonic())
+
+    def _clear_login_failures(client_ip: str, username: str) -> None:
+        """Reset failed login attempts after successful authentication."""
+        login_failures.pop((client_ip, username.lower()), None)
+
+    def _require_login(fn: Callable) -> Callable:
+        """Redirect unauthenticated visitors to the login screen."""
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            """Ensure a logged-in session exists before invoking the route handler."""
+            if "user" not in session or "role" not in session:
+                return redirect(url_for("login"))
+            return fn(*args, **kwargs)
+        return wrapper
+
+    def _require_approver(fn: Callable) -> Callable:
+        """Require authenticated approver role; viewers always receive HTTP 403."""
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            """Ensure an authenticated approver session exists before invoking the route handler."""
+            if "user" not in session or "role" not in session:
+                return redirect(url_for("login"))
+            if session.get("role") != "approver":
+                abort(403, description="Approver role is required to perform this action.")
+            return fn(*args, **kwargs)
+        return wrapper
+
+    def _get_extractor():
+        """Build the configured extractor for single-PDF upload processing."""
+        if extractor_factory is not None:
+            return extractor_factory(cfg)
+        if upload_replay_default or not cfg.has_gemini_key():
+            return ReplayExtractor(cfg)
+        return GeminiExtractor(cfg)
+
+    @app.route("/login", methods=["GET", "POST"])
+    def login():
+        """Authenticate a configured viewer or approver account with rate limiting."""
+        if request.method == "POST":
+            username = (request.form.get("username") or "").strip()
+            password = request.form.get("password") or ""
+            client_ip = request.remote_addr or "127.0.0.1"
+
+            if _is_rate_limited(client_ip, username):
+                flash("Too many failed login attempts. Please wait 5 minutes and try again.", "error")
+                return render_template("login.html", configured=bool(configured_users)), 429
+
+            account = configured_users.get(username)
+            if account and check_password_hash(account["password_hash"], password):
+                _clear_login_failures(client_ip, username)
+                session.clear()
+                session["user"] = username
+                session["role"] = account["role"]
+                return redirect(url_for("index"))
+
+            _record_login_failure(client_ip, username)
+            flash("Invalid username or password.", "error")
+            return render_template("login.html", configured=bool(configured_users)), 401
+
+        return render_template("login.html", configured=bool(configured_users))
+
+    @app.route("/logout", methods=["POST"])
+    @_require_login
+    def logout():
+        """Clear the user session and redirect back to the login screen."""
+        session.clear()
+        flash("Signed out.", "info")
+        return redirect(url_for("login"))
+
+    @app.route("/")
+    @_require_login
+    def index():
+        """List processed documents with status, type, and supplier filters plus summary counts."""
+        all_docs = list_documents(cfg.db_path)
+        status_filter = (request.args.get("status") or "").strip()
+        type_filter = (request.args.get("type") or "").strip()
+        supplier_filter = (request.args.get("supplier") or "").strip()
+
+        counts = {
+            "total": len(all_docs),
+            "PENDING_APPROVAL": sum(1 for d in all_docs if d["status"] == "PENDING_APPROVAL"),
+            "FLAGGED": sum(1 for d in all_docs if d["status"] == "FLAGGED"),
+            "NEEDS_CLARIFICATION": sum(1 for d in all_docs if d["status"] == "NEEDS_CLARIFICATION"),
+            "DECIDED": sum(1 for d in all_docs if d["status"] in ("APPROVED", "REJECTED", "ON_HOLD", "AWAITING_SUPPLIER")),
+        }
+
+        filtered = []
+        for d in all_docs:
+            if status_filter and d["status"] != status_filter:
+                continue
+            if type_filter and (d["document_type"] or "") != type_filter:
+                continue
+            if supplier_filter and (d["supplier_name"] or "").lower() != supplier_filter.lower():
+                continue
+            filtered.append(d)
+
+        suppliers = sorted({d["supplier_name"] for d in all_docs if d["supplier_name"]})
+        doc_types = sorted({d["document_type"] for d in all_docs if d["document_type"]})
+        statuses = sorted({d["status"] for d in all_docs if d["status"]})
+
+        return render_template(
+            "index.html",
+            docs=filtered,
+            counts=counts,
+            suppliers=suppliers,
+            doc_types=doc_types,
+            statuses=statuses,
+            status_filter=status_filter,
+            type_filter=type_filter,
+            supplier_filter=supplier_filter,
+        )
+
+    @app.route("/upload", methods=["POST"])
+    @_require_approver
+    def upload():
+        """Safely ingest exactly ONE uploaded PDF using the existing process_document pipeline."""
+        files = request.files.getlist("pdf_file")
+        if len(files) != 1 or not files[0] or not files[0].filename:
+            flash("Please choose exactly one PDF file to upload.", "error")
+            return redirect(url_for("index"))
+
+        upload_file = files[0]
+        if not upload_file.filename.lower().endswith(".pdf"):
+            flash("Upload refused: only .pdf files are accepted.", "error")
+            return redirect(url_for("index"))
+
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        # Never trust client-supplied filenames or paths; generate a random UUID filename.
+        safe_name = f"{uuid.uuid4().hex}.pdf"
+        saved_path = upload_dir / safe_name
+        upload_file.save(str(saved_path))
+
+        as_of_raw = (request.form.get("as_of") or "").strip()
+        try:
+            as_of = date.fromisoformat(as_of_raw) if as_of_raw else date.today()
+        except ValueError:
+            flash("Invalid as-of date format; expected YYYY-MM-DD.", "error")
+            return redirect(url_for("index"))
+
+        try:
+            extractor = _get_extractor()
+            res = process_document(
+                saved_path,
+                db_path=cfg.db_path,
+                extractor=extractor,
+                as_of=as_of,
+                settings=cfg,
+                mongo_logger=MongoRunLogger(cfg),
+            )
+            if res["status"] == "FAILED":
+                flash(mask_ibans_in_text(f"Document #{res['document_id']} failed: {res.get('error')}"), "error")
+            else:
+                flash(
+                    mask_ibans_in_text(
+                        f"Processed document #{res['document_id']}: {res['status']} / {res['proposed_action']}."
+                    ),
+                    "success",
+                )
+            return redirect(url_for("document_detail", doc_id=res["document_id"]))
+        except Exception as exc:
+            flash(f"Upload processing failed: {_safe_error_text(exc, cfg)}", "error")
+            return redirect(url_for("index"))
+
+    @app.route("/documents/<int:doc_id>")
+    @_require_login
+    def document_detail(doc_id: int):
+        """Show masked extracted evidence, checks, findings, redacted PDF preview, and actions."""
+        doc = get_document(cfg.db_path, doc_id)
+        if doc is None:
+            abort(404)
+
+        ext = json.loads(doc["verified_extraction_json"]) if doc.get("verified_extraction_json") else {}
+        checks_data = json.loads(doc["checks_json"]) if doc.get("checks_json") else {"checks": []}
+        fields = _collect_field_map(ext) if ext else []
+        masked_findings = [
+            {
+                **f,
+                "message": mask_ibans_in_text(f["message"]),
+                "evidence": mask_ibans_in_text(f["evidence"] or ""),
+                "resolution_note": mask_ibans_in_text(f["resolution_note"] or ""),
+            }
+            for f in doc["findings"]
+        ]
+        masked_checks = [
+            {
+                **c,
+                "expected": mask_ibans_in_text(str(c["expected"])) if c.get("expected") is not None else "",
+                "found": mask_ibans_in_text(str(c["found"])) if c.get("found") is not None else "",
+                "detail": mask_ibans_in_text(str(c.get("detail") or "")),
+            }
+            for c in checks_data.get("checks", [])
+        ]
+        masked_corrections = [
+            {
+                **cor,
+                "original_value": mask_ibans_in_text(str(cor["original_value"] or "")),
+                "corrected_value": mask_ibans_in_text(str(cor["corrected_value"] or "")),
+                "reason": mask_ibans_in_text(str(cor["reason"] or "")),
+            }
+            for cor in doc["corrections"]
+        ]
+        override_options = sorted(a for a in ALLOWED_ACTIONS if a != doc.get("proposed_action"))
+        selected_field = (request.args.get("highlight") or "").strip()
+        preview_page = request.args.get("page", default=1, type=int) or 1
+        sup_name, verified_iban, iban_field_label = _extract_verified_iban_from_doc(doc)
+        has_iban_change_flow = bool(verified_iban and sup_name)
+
+        return render_template(
+            "detail.html",
+            doc=doc,
+            fields=fields,
+            checks=masked_checks,
+            findings=masked_findings,
+            corrections=masked_corrections,
+            override_options=override_options,
+            selected_field=selected_field,
+            preview_page=preview_page,
+            has_iban_change_flow=has_iban_change_flow,
+            iban_field_label=iban_field_label,
+            verified_iban_masked=mask_iban(verified_iban) if verified_iban else None,
+            demo_otp_mode=cfg.demo_otp_mode,
+        )
+
+    @app.route("/documents/<int:doc_id>/preview/<int:page_num>.png")
+    @_require_login
+    def document_preview(doc_id: int, page_num: int):
+        """Serve a redacted PNG preview of one PDF page with IBANs blacked out."""
+        doc = get_document(cfg.db_path, doc_id)
+        if doc is None:
+            abort(404)
+
+        known_ibans: list[str] = []
+        for sup in get_trusted_suppliers(cfg.db_path):
+            if sup.get("trusted_iban"):
+                known_ibans.append(sup["trusted_iban"])
+        ext = json.loads(doc["verified_extraction_json"]) if doc.get("verified_extraction_json") else {}
+        if ext:
+            for sec_name in ("invoice", "bank_change_letter"):
+                sec = ext.get(sec_name) or {}
+                for k, v in sec.items():
+                    if "iban" in k.lower() and isinstance(v, dict) and v.get("value"):
+                        known_ibans.append(str(v["value"]))
+
+        field_key = (request.args.get("field") or "").strip()
+        bbox, is_iban = _find_highlight_box(ext, field_key, page_num) if ext else (None, False)
+        try:
+            png_bytes = _render_redacted_preview_png(
+                Path(doc["file_path"]),
+                page_num=page_num,
+                known_ibans=known_ibans,
+                highlight_box=bbox,
+                highlight_is_iban=is_iban,
+            )
+            return Response(png_bytes, mimetype="image/png")
+        except ValueError as exc:
+            return Response(mask_ibans_in_text(str(exc)), status=422, mimetype="text/plain")
+
+    @app.route("/documents/<int:doc_id>/approve", methods=["POST"])
+    @_require_approver
+    def action_approve(doc_id: int):
+        """Approve the document's proposed action via src.approval.approve_document."""
+        try:
+            res = approve_document(
+                cfg.db_path,
+                doc_id,
+                user=session["user"],
+                outbox_dir=cfg.outbox_dir,
+                hold_dir=cfg.hold_dir,
+            )
+            flash(mask_ibans_in_text(f"Approved: {res['action']} ({res['new_status']}). {res['execution']['result']}"), "success")
+        except (ApprovalError, ExecutionRefusedError, ExecutionFailedError) as exc:
+            flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+        return redirect(url_for("document_detail", doc_id=doc_id))
+
+    @app.route("/documents/<int:doc_id>/override", methods=["POST"])
+    @_require_approver
+    def action_override(doc_id: int):
+        """Override the document's proposed action with a written reason."""
+        action = (request.form.get("action") or "").strip()
+        reason = (request.form.get("reason") or "").strip()
+        try:
+            res = override_document(
+                cfg.db_path,
+                doc_id,
+                action=action,
+                user=session["user"],
+                reason=reason,
+                outbox_dir=cfg.outbox_dir,
+                hold_dir=cfg.hold_dir,
+            )
+            flash(mask_ibans_in_text(f"Overrode to {res['action']} ({res['new_status']}). {res['execution']['result']}"), "success")
+        except (ApprovalError, ExecutionRefusedError, ExecutionFailedError) as exc:
+            flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+        return redirect(url_for("document_detail", doc_id=doc_id))
+
+    @app.route("/documents/<int:doc_id>/findings/<int:finding_id>/resolve", methods=["POST"])
+    @_require_approver
+    def action_resolve_finding(doc_id: int, finding_id: int):
+        """Resolve one non-iban_mismatch finding with a required note."""
+        note = (request.form.get("note") or "").strip()
+        try:
+            res = resolve_finding(cfg.db_path, doc_id, finding_id, user=session["user"], note=note)
+            flash(f"Finding resolved. Remaining open: {res['remaining_unresolved']}. Status: {res['new_status']}.", "success")
+        except ApprovalError as exc:
+            flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+        return redirect(url_for("document_detail", doc_id=doc_id))
+
+    @app.route("/documents/<int:doc_id>/correct", methods=["POST"])
+    @_require_approver
+    def action_correct_field(doc_id: int):
+        """Store a human correction beside the original extraction and rerun checks."""
+        field_path = (request.form.get("field_path") or "").strip()
+        new_value = (request.form.get("new_value") or "").strip()
+        reason = (request.form.get("reason") or "").strip()
+        try:
+            res = correct_field(
+                cfg.db_path,
+                doc_id,
+                field_path=field_path,
+                new_value=new_value,
+                user=session["user"],
+                reason=reason,
+            )
+            flash(
+                mask_ibans_in_text(
+                    f"Corrected {res['field_path']}. New status: {res['new_status']} ({res['new_proposed_action']})."
+                ),
+                "success",
+            )
+        except ApprovalError as exc:
+            flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+        return redirect(url_for("document_detail", doc_id=doc_id))
+
+    @app.route("/documents/<int:doc_id>/recheck", methods=["POST"])
+    @_require_approver
+    def action_recheck(doc_id: int):
+        """Rerun deterministic checks on an undecided document against current trusted records."""
+        try:
+            res = recheck_document(cfg.db_path, doc_id, user=session["user"])
+            flash(f"Rechecked: {res['old_status']} -> {res['new_status']} ({res['new_proposed_action']}).", "success")
+        except ApprovalError as exc:
+            flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+        return redirect(url_for("document_detail", doc_id=doc_id))
+
+    @app.route("/documents/<int:doc_id>/retry-exec", methods=["POST"])
+    @_require_approver
+    def action_retry_exec(doc_id: int):
+        """Retry a FAILED execution for an existing approval (never executes twice after success)."""
+        try:
+            res = retry_execution(cfg.db_path, doc_id, outbox_dir=cfg.outbox_dir, hold_dir=cfg.hold_dir)
+            flash(mask_ibans_in_text(f"Execution retried: {res['result']}"), "success")
+        except (ExecutionRefusedError, ExecutionFailedError) as exc:
+            flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+        return redirect(url_for("document_detail", doc_id=doc_id))
+
+    @app.route("/documents/<int:doc_id>/iban-change", methods=["GET", "POST"])
+    @_require_approver
+    def iban_change(doc_id: int):
+        """Document-linked two-step OTP trusted-IBAN change screen.
+
+        The proposed new IBAN is ALWAYS pulled from the document's verified extracted field,
+        never from form input. DEMO_OTP_MODE is off by default and labeled 'Demo only, no SMS is sent'.
+        """
+        doc = get_document(cfg.db_path, doc_id)
+        if doc is None:
+            abort(404)
+
+        sup_name, verified_iban, iban_field_label = _extract_verified_iban_from_doc(doc)
+        matched_sup = None
+        if doc.get("matched_supplier_id") is not None:
+            matched_sup = next((s for s in get_trusted_suppliers(cfg.db_path) if s["id"] == doc["matched_supplier_id"]), None)
+        old_iban_masked = mask_iban(matched_sup["trusted_iban"]) if (matched_sup and matched_sup.get("trusted_iban")) else "(none)"
+        new_iban_masked = mask_iban(verified_iban) if verified_iban else "(none)"
+
+        active_challenge: dict[str, Any] | None = None
+        demo_code: str | None = None
+        challenge_id_param = request.args.get("challenge_id", type=int)
+        if challenge_id_param:
+            active_challenge = get_iban_challenge(cfg.db_path, challenge_id_param)
+            if active_challenge and session.get("last_demo_challenge_id") == challenge_id_param:
+                demo_code = session.get("last_demo_otp")
+
+        if request.method == "POST":
+            step = (request.form.get("step") or "").strip()
+            if step == "request":
+                if not verified_iban or not sup_name:
+                    flash("Refused: this document has no verified extracted IBAN to propose.", "error")
+                    return redirect(url_for("iban_change", doc_id=doc_id))
+                channel = (request.form.get("channel") or "").strip() or None
+                note = (request.form.get("note") or "").strip()
+                try:
+                    ch = create_iban_change_challenge(
+                        cfg.db_path,
+                        supplier_name=sup_name,
+                        new_iban=verified_iban,
+                        user=session["user"],
+                        note=note,
+                        demo_otp_mode=cfg.demo_otp_mode,
+                        ttl_seconds=cfg.otp_ttl_seconds,
+                        max_attempts=cfg.otp_max_attempts,
+                        channel=channel,
+                    )
+                    # Store demo code briefly in the server-signed session solely for the confirmation screen.
+                    session["last_demo_challenge_id"] = ch["challenge_id"]
+                    session["last_demo_otp"] = ch.get("demo_otp")
+                    flash("OTP challenge created (Demo only, no SMS is sent).", "info")
+                    return redirect(url_for("iban_change", doc_id=doc_id, challenge_id=ch["challenge_id"]))
+                except IbanVerificationError as exc:
+                    flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+                    return redirect(url_for("iban_change", doc_id=doc_id))
+
+            if step == "verify":
+                challenge_id = request.form.get("challenge_id", type=int) or 0
+                otp_value = (request.form.get("otp") or "").strip()
+                try:
+                    res = verify_iban_change_challenge(
+                        cfg.db_path,
+                        challenge_id=challenge_id,
+                        otp=otp_value,
+                        user=session["user"],
+                    )
+                    session.pop("last_demo_challenge_id", None)
+                    session.pop("last_demo_otp", None)
+                    flash(
+                        mask_ibans_in_text(
+                            f"Trusted IBAN updated for {res['supplier']} ({res['old_iban_masked']} -> {res['new_iban_masked']}). "
+                            "Run Recheck below to clear any matching invoice finding."
+                        ),
+                        "success",
+                    )
+                    return redirect(url_for("document_detail", doc_id=doc_id))
+                except IbanVerificationError as exc:
+                    flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+                    return redirect(url_for("iban_change", doc_id=doc_id, challenge_id=challenge_id))
+
+        return render_template(
+            "iban_change.html",
+            doc=doc,
+            supplier_name=sup_name,
+            matched_sup=matched_sup,
+            old_iban_masked=old_iban_masked,
+            new_iban_masked=new_iban_masked,
+            iban_field_label=iban_field_label,
+            verified_iban_present=bool(verified_iban),
+            demo_otp_mode=cfg.demo_otp_mode,
+            active_challenge=active_challenge,
+            demo_code=demo_code,
+        )
+
+    @app.route("/audit")
+    @_require_login
+    def audit():
+        """Render the read-only chronological UTC audit log with all IBANs masked."""
+        entries = []
+        for e in get_audit_log(cfg.db_path):
+            entries.append(
+                {
+                    **e,
+                    "reason": mask_ibans_in_text(str(e["reason"] or "")),
+                    "override_reason": mask_ibans_in_text(str(e["override_reason"] or "")),
+                    "execution_result": mask_ibans_in_text(str(e["execution_result"] or "")),
+                }
+            )
+        return render_template("audit.html", entries=entries)
+
+    return app
+
+
+def main() -> int:
+    """Run the local-only Flask development server (127.0.0.1, debug=False) or hash a password."""
+    parser = argparse.ArgumentParser(description="HOPn local Flask review UI (127.0.0.1 only, debug off).")
+    parser.add_argument("--hash-password", action="store_true", help="Interactively generate a Werkzeug password hash.")
+    parser.add_argument("--port", type=int, default=5000)
+    args = parser.parse_args()
+
+    if args.hash_password:
+        pw = getpass.getpass("Enter password to hash: ")
+        print(generate_password_hash(pw))
+        return 0
+
+    app = create_app()
+    # Explicitly bind loopback only with debug disabled.
+    app.run(host="127.0.0.1", port=args.port, debug=False)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

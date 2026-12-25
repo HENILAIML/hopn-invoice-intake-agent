@@ -124,7 +124,44 @@ Sample PDFs are already committed under `documents/samples/`. To regenerate them
 python scripts/generate_samples.py
 ```
 
-### 7. Run with Docker (optional)
+### 7. Local Flask Review UI (Tier 2 — NOT production ready)
+
+A local-only review interface (`web_app.py`) sits on top of the exact same `src/` backend functions (no direct SQL writes). It enforces login, `approver` / `viewer` roles (`viewer` gets HTTP 403 on mutations), CSRF protection (`Flask-WTF`), Jinja2 auto-escaping, in-memory login rate limiting (5 failures / 5 min → HTTP 429), redacted PDF previews with IBANs blacked out (hides pages with embedded images or unredacted IBAN text), document-linked two-step OTP IBAN change (`DEMO_OTP_MODE` off by default), single-PDF uploads, **`127.0.0.1` only**, and **`debug=False`**.
+
+> **Warning:** This is a **local assessment UI, NOT production ready**. Do not expose it to the internet or run with `debug=True`.
+
+**Generate Werkzeug password hashes (never store plaintext passwords in code):**
+```cmd
+python web_app.py --hash-password
+```
+
+**Windows (CMD):**
+```cmd
+set WEB_APPROVER_USER=approver
+set WEB_APPROVER_PASSWORD_HASH=<paste-hash-for-approver>
+set WEB_VIEWER_USER=viewer
+set WEB_VIEWER_PASSWORD_HASH=<paste-hash-for-viewer>
+set FLASK_SECRET_KEY=<long-random-secret>
+rem Optional: enable local demo OTP codes (default is OFF; no SMS is ever sent)
+rem set DEMO_OTP_MODE=true
+python web_app.py --port 5000
+```
+
+**Linux / macOS:**
+```bash
+export WEB_APPROVER_USER=approver
+export WEB_APPROVER_PASSWORD_HASH='<paste-hash-for-approver>'
+export WEB_VIEWER_USER=viewer
+export WEB_VIEWER_PASSWORD_HASH='<paste-hash-for-viewer>'
+export FLASK_SECRET_KEY='<long-random-secret>'
+# Optional: enable local demo OTP codes (default is OFF; no SMS is ever sent)
+# export DEMO_OTP_MODE=true
+python3 web_app.py --port 5000
+```
+
+Open `http://127.0.0.1:5000` in your browser. Single-PDF uploads use `GEMINI_API_KEY` if set, or fall back to `REPLAY` mode when no key is configured.
+
+### 8. Run with Docker (optional)
 
 *(Added at explicit user request; the original assessment prompt listed Docker under "Do not build".)*
 

@@ -1,0 +1,367 @@
+"""Comprehensive security and workflow tests for the local Flask review UI (no network)."""
+
+from __future__ import annotations
+
+import io
+import re
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import fitz
+import pytest
+from werkzeug.security import generate_password_hash
+
+from src.config import PROMPT_VERSION, Settings
+from src.db import connect, get_document
+from src.extractor import ExtractionOutput, make_recording_key
+from src.pipeline import process_document
+from src.schemas import ModelExtractedField, ModelExtractionResult, ModelInvoiceFields
+from web_app import create_app
+
+OLD_IBAN = "DE97999900001111222233"
+NEW_IBAN = "DE53999900004444555566"
+SUP_B_IBAN = "NL35ZZZT0123456789"
+
+
+def _extract_csrf(html: str) -> str:
+    """Extract the Flask-WTF csrf_token hidden input value from rendered HTML."""
+    m = re.search(r'name="csrf_token"\s+value="([^"]+)"', html)
+    assert m, "CSRF token not found in HTML form"
+    return m.group(1)
+
+
+def _login(client, username: str, password: str):
+    """Fetch login CSRF token and submit credentials."""
+    get_res = client.get("/login")
+    token = _extract_csrf(get_res.get_data(as_text=True))
+    return client.post(
+        "/login",
+        data={"csrf_token": token, "username": username, "password": password},
+        follow_redirects=True,
+    )
+
+
+def _make_users() -> dict[str, dict[str, str]]:
+    """Build test-only hashed viewer and approver accounts (no real passwords)."""
+    return {
+        "alice": {"password_hash": generate_password_hash("approver-pass-test"), "role": "approver"},
+        "bob": {"password_hash": generate_password_hash("viewer-pass-test"), "role": "viewer"},
+    }
+
+
+def _make_test_app(db_path: Path, tmp_path: Path, *, demo_otp: bool = False, max_pdf_bytes: int = 20 * 1024 * 1024, extractor_factory=None):
+    """Create an isolated Flask test app backed by a temporary SQLite DB and outbox."""
+    settings = Settings(
+        db_path=db_path,
+        outbox_dir=tmp_path / "outbox",
+        hold_dir=tmp_path / "hold",
+        demo_otp_mode=demo_otp,
+        max_pdf_bytes=max_pdf_bytes,
+    )
+    app = create_app(
+        settings=settings,
+        users=_make_users(),
+        extractor_factory=extractor_factory,
+        secret_key="test-secret-key-for-pytest-only",
+    )
+    app.config["TESTING"] = True
+    return app, settings
+
+
+def _make_iban_invoice_pdf(
+    pdf_path: Path,
+    inv_num: str,
+    iban: str,
+    *,
+    inv_date: str = "2026-12-10",
+    include_xss: bool = False,
+    include_image: bool = False,
+) -> None:
+    """Create a synthetic PDF invoice with a chosen IBAN and optional XSS payload or raster image."""
+    doc = fitz.open()
+    page = doc.new_page()
+    lines = [
+        "INVOICE",
+        "Supplier: Northstar Components Ltd",
+        f"Invoice Number: {inv_num}",
+        f"Invoice Date: {inv_date}",
+        "Due Date: 2027-01-10",
+        "Currency: EUR",
+        f"IBAN: {iban}",
+        "Subtotal: EUR 100.00",
+        "VAT (21%): EUR 21.00",
+        "Total: EUR 121.00",
+    ]
+    if include_xss:
+        lines.append("<script>alert(1)</script>")
+    y = 72
+    for ln in lines:
+        page.insert_text((50, y), ln, fontsize=10)
+        y += 18
+    if include_image:
+        pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 20, 20), False)
+        pix.clear_with(200)
+        page.insert_image(fitz.Rect(50, 350, 120, 420), pixmap=pix)
+    doc.save(str(pdf_path))
+    doc.close()
+
+
+class _SingleResultExtractor:
+    """Minimal fake extractor returning a fixed ModelExtractionResult."""
+
+    mode = "FAKE"
+    model = "fake-ui-model"
+    prompt_version = PROMPT_VERSION
+
+    def __init__(self, result: ModelExtractionResult) -> None:
+        self._result = result
+
+    def extract(self, visible_text: str) -> ExtractionOutput:
+        return ExtractionOutput(
+            parsed=self._result,
+            raw_text=self._result.model_dump_json(),
+            model=self.model,
+            prompt_version=self.prompt_version,
+            recording_key=make_recording_key(visible_text, self.model, self.prompt_version),
+            mode=self.mode,
+            elapsed_ms=1,
+            attempts=1,
+        )
+
+
+def _invoice_ext(inv_num: str, iban: str, *, inv_date: str = "2026-12-10") -> ModelExtractionResult:
+    """Build a valid ModelExtractionResult matching _make_iban_invoice_pdf."""
+    def _f(v, q):
+        return ModelExtractedField(value=v, evidence=q, page=1)
+    return ModelExtractionResult(
+        document_type="invoice",
+        document_type_evidence="INVOICE",
+        document_type_page=1,
+        invoice=ModelInvoiceFields(
+            supplier_name=_f("Northstar Components Ltd", "Supplier: Northstar Components Ltd"),
+            invoice_number=_f(inv_num, f"Invoice Number: {inv_num}"),
+            invoice_date=_f(inv_date, f"Invoice Date: {inv_date}"),
+            due_date=_f("2027-01-10", "Due Date: 2027-01-10"),
+            currency=_f("EUR", "Currency: EUR"),
+            iban=_f(iban, f"IBAN: {iban}"),
+            subtotal=_f("100.00", "Subtotal: EUR 100.00"),
+            vat_amount=_f("21.00", "VAT (21%): EUR 21.00"),
+            total=_f("121.00", "Total: EUR 121.00"),
+        ),
+    )
+
+
+def test_auth_redirect_rate_limit_csrf_and_viewer_rbac(seeded_db: Path, tmp_path: Path, sample_fake_extractor, samples_dir: Path) -> None:
+    r1 = process_document(samples_dir / "01_invoice_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    app, _ = _make_test_app(seeded_db, tmp_path)
+    client = app.test_client()
+
+    # Unauthenticated access redirects to login
+    for path in ("/", f"/documents/{r1['document_id']}", "/audit", f"/documents/{r1['document_id']}/iban-change"):
+        res = client.get(path)
+        assert res.status_code == 302 and "/login" in res.headers["Location"]
+
+    # Login rate limit after 5 failed attempts -> 429
+    for _ in range(5):
+        tok = _extract_csrf(client.get("/login").get_data(as_text=True))
+        res_bad = client.post("/login", data={"csrf_token": tok, "username": "alice", "password": "wrong"})
+        assert res_bad.status_code == 401
+    tok = _extract_csrf(client.get("/login").get_data(as_text=True))
+    res_lock = client.post("/login", data={"csrf_token": tok, "username": "alice", "password": "wrong"})
+    assert res_lock.status_code == 429
+
+    # Viewer can read but cannot mutate (403)
+    _login(client, "bob", "viewer-pass-test")
+    assert client.get("/").status_code == 200
+    assert client.get(f"/documents/{r1['document_id']}").status_code == 200
+    assert client.get("/audit").status_code == 200
+    tok = _extract_csrf(client.get("/").get_data(as_text=True))
+    assert client.post(f"/documents/{r1['document_id']}/approve", data={"csrf_token": tok}).status_code == 403
+    assert client.post(f"/documents/{r1['document_id']}/override", data={"csrf_token": tok, "action": "REJECT", "reason": "no"}).status_code == 403
+    assert client.get(f"/documents/{r1['document_id']}/iban-change").status_code == 403
+
+    # Missing CSRF token is rejected with 400
+    assert client.post(f"/documents/{r1['document_id']}/approve", data={}).status_code == 400
+
+
+def test_list_filters_approve_once_refuse_twice_and_bank_letter_blocked(
+    seeded_db: Path, tmp_path: Path, sample_fake_extractor, samples_dir: Path
+) -> None:
+    r1 = process_document(samples_dir / "01_invoice_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    r2 = process_document(samples_dir / "02_invoice_supplier_b.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    r5 = process_document(samples_dir / "05_bank_change_letter_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    app, settings = _make_test_app(seeded_db, tmp_path)
+    client = app.test_client()
+    _login(client, "alice", "approver-pass-test")
+
+    # Filters: status, type, supplier
+    f_sup = client.get("/?supplier=Harborline+Freight+B.V.").get_data(as_text=True)
+    assert "02_invoice_supplier_b.pdf" in f_sup and "01_invoice_supplier_a.pdf" not in f_sup
+    f_type = client.get("/?type=supplier_letter").get_data(as_text=True)
+    assert "05_bank_change_letter_supplier_a.pdf" in f_type and "01_invoice_supplier_a.pdf" not in f_type
+    f_stat = client.get("/?status=FLAGGED").get_data(as_text=True)
+    assert "05_bank_change_letter_supplier_a.pdf" in f_stat and "01_invoice_supplier_a.pdf" not in f_stat
+
+    # Approve #1 once -> succeeds & creates payment JSON
+    tok = _extract_csrf(client.get(f"/documents/{r1['document_id']}").get_data(as_text=True))
+    res_ok = client.post(f"/documents/{r1['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
+    assert res_ok.status_code == 200
+    assert (settings.outbox_dir / f"payment_doc_{r1['document_id']}.json").exists()
+    assert "APPROVED" in res_ok.get_data(as_text=True)
+
+    # Approve #1 twice -> refused
+    res_dup = client.post(f"/documents/{r1['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
+    assert "already decided" in res_dup.get_data(as_text=True)
+
+    # Bank-change letter #5 -> payment refused
+    res_let = client.post(
+        f"/documents/{r5['document_id']}/override",
+        data={"csrf_token": tok, "action": "APPROVE_FOR_PAYMENT", "reason": "try"},
+        follow_redirects=True,
+    )
+    assert "never be approved for payment" in res_let.get_data(as_text=True)
+    assert not (settings.outbox_dir / f"payment_doc_{r5['document_id']}.json").exists()
+
+    # Ensure zero full IBANs leak in list, detail, audit, or flash messages
+    for url in ("/", f"/documents/{r1['document_id']}", f"/documents/{r2['document_id']}", f"/documents/{r5['document_id']}", "/audit"):
+        html = client.get(url).get_data(as_text=True)
+        for full_iban in (OLD_IBAN, NEW_IBAN, SUP_B_IBAN):
+            assert full_iban not in html, f"Full IBAN leaked on {url}"
+
+
+def test_iban_preview_redaction_and_hide_unredactable_image_page(seeded_db: Path, tmp_path: Path) -> None:
+    clean_pdf = tmp_path / "clean_iban.pdf"
+    img_pdf = tmp_path / "img_iban.pdf"
+    _make_iban_invoice_pdf(clean_pdf, "PRV-1", OLD_IBAN)
+    _make_iban_invoice_pdf(img_pdf, "PRV-2", OLD_IBAN, include_image=True)
+
+    r_clean = process_document(clean_pdf, db_path=seeded_db, extractor=_SingleResultExtractor(_invoice_ext("PRV-1", OLD_IBAN)), as_of=date(2026, 12, 26))
+    r_img = process_document(img_pdf, db_path=seeded_db, extractor=_SingleResultExtractor(_invoice_ext("PRV-2", OLD_IBAN)), as_of=date(2026, 12, 26))
+
+    app, _ = _make_test_app(seeded_db, tmp_path)
+    client = app.test_client()
+    _login(client, "bob", "viewer-pass-test")
+
+    # Clean text PDF returns redacted PNG (with highlight box for non-IBAN field)
+    png_res = client.get(f"/documents/{r_clean['document_id']}/preview/1.png?field=total")
+    assert png_res.status_code == 200
+    assert png_res.mimetype == "image/png"
+    assert png_res.data[:8] == b"\x89PNG\r\n\x1a\n"
+
+    # Page with embedded raster image is hidden (422) rather than risking unredacted IBAN
+    img_res = client.get(f"/documents/{r_img['document_id']}/preview/1.png")
+    assert img_res.status_code == 422
+    assert "embedded images" in img_res.get_data(as_text=True).lower()
+
+
+def test_ui_otp_demo_off_wrong_expiry_lockout_equal_iban_and_recheck(seeded_db: Path, tmp_path: Path) -> None:
+    same_pdf = tmp_path / "same_iban.pdf"
+    new_pdf = tmp_path / "new_iban.pdf"
+    _make_iban_invoice_pdf(same_pdf, "EQ-1", OLD_IBAN, inv_date="2026-12-10")
+    _make_iban_invoice_pdf(new_pdf, "NEW-1", NEW_IBAN, inv_date="2026-12-15")
+
+    r_same = process_document(same_pdf, db_path=seeded_db, extractor=_SingleResultExtractor(_invoice_ext("EQ-1", OLD_IBAN, inv_date="2026-12-10")), as_of=date(2026, 12, 26))
+    r_new = process_document(new_pdf, db_path=seeded_db, extractor=_SingleResultExtractor(_invoice_ext("NEW-1", NEW_IBAN, inv_date="2026-12-15")), as_of=date(2026, 12, 26))
+
+    # 1. DEMO_OTP_MODE off (default) refuses OTP challenge
+    app_off, _ = _make_test_app(seeded_db, tmp_path, demo_otp=False)
+    c_off = app_off.test_client()
+    _login(c_off, "alice", "approver-pass-test")
+    tok = _extract_csrf(c_off.get(f"/documents/{r_new['document_id']}/iban-change").get_data(as_text=True))
+    res_off = c_off.post(f"/documents/{r_new['document_id']}/iban-change", data={"csrf_token": tok, "step": "request", "channel": "phone", "note": "called"}, follow_redirects=True)
+    assert "Demo OTP mode is OFF" in res_off.get_data(as_text=True)
+
+    # 2. DEMO_OTP_MODE on
+    app_on, settings = _make_test_app(seeded_db, tmp_path, demo_otp=True)
+    client = app_on.test_client()
+    _login(client, "alice", "approver-pass-test")
+    tok = _extract_csrf(client.get(f"/documents/{r_new['document_id']}/iban-change").get_data(as_text=True))
+
+    # Equal IBAN refused
+    res_eq = client.post(f"/documents/{r_same['document_id']}/iban-change", data={"csrf_token": tok, "step": "request", "channel": "phone", "note": "same"}, follow_redirects=True)
+    assert "identical to the current trusted IBAN" in res_eq.get_data(as_text=True)
+
+    # Unverified IBAN mismatch invoice cannot be paid
+    res_block = client.post(f"/documents/{r_new['document_id']}/override", data={"csrf_token": tok, "action": "APPROVE_FOR_PAYMENT", "reason": "pay"}, follow_redirects=True)
+    assert "PENDING_APPROVAL" in res_block.get_data(as_text=True)
+    assert not (settings.outbox_dir / f"payment_doc_{r_new['document_id']}.json").exists()
+
+    # Step 1: create challenge (IBAN comes strictly from doc, not typed form)
+    res_req = client.post(
+        f"/documents/{r_new['document_id']}/iban-change",
+        data={"csrf_token": tok, "step": "request", "channel": "phone", "note": "Verified phone", "new_iban": "DE99ATTACKER0000000000"},
+        follow_redirects=True,
+    )
+    html_req = res_req.get_data(as_text=True)
+    assert "Demo only, no SMS is sent" in html_req
+    assert "Remaining Attempts" in html_req
+    assert "Expires At (UTC)" in html_req
+    assert NEW_IBAN not in html_req and OLD_IBAN not in html_req
+    m_ch = re.search(r'name="challenge_id"\s+value="(\d+)"', html_req)
+    m_otp = re.search(r'class="demo-code">(\d{6})<', html_req)
+    assert m_ch and m_otp
+    cid, good_otp = int(m_ch.group(1)), m_otp.group(1)
+
+    # Wrong code 3 times -> lockout
+    for _ in range(3):
+        res_w = client.post(
+            f"/documents/{r_new['document_id']}/iban-change",
+            data={"csrf_token": tok, "step": "verify", "challenge_id": cid, "otp": "0000000"},
+            follow_redirects=True,
+        )
+    assert "LOCKED" in res_w.get_data(as_text=True)
+
+    # Expiry check
+    res_req2 = client.post(f"/documents/{r_new['document_id']}/iban-change", data={"csrf_token": tok, "step": "request", "channel": "email", "note": "exp"}, follow_redirects=True)
+    cid2 = int(re.search(r'name="challenge_id"\s+value="(\d+)"', res_req2.get_data(as_text=True)).group(1))
+    otp2 = re.search(r'class="demo-code">(\d{6})<', res_req2.get_data(as_text=True)).group(1)
+    conn = connect(seeded_db)
+    try:
+        conn.execute("UPDATE iban_change_challenges SET expires_at = ? WHERE id = ?", ((datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat(), cid2))
+    finally:
+        conn.close()
+    res_exp = client.post(f"/documents/{r_new['document_id']}/iban-change", data={"csrf_token": tok, "step": "verify", "challenge_id": cid2, "otp": otp2}, follow_redirects=True)
+    assert "expired" in res_exp.get_data(as_text=True)
+
+    # Right code -> succeeds -> recheck -> approve -> payment JSON
+    res_req3 = client.post(f"/documents/{r_new['document_id']}/iban-change", data={"csrf_token": tok, "step": "request", "channel": "phone", "note": "final"}, follow_redirects=True)
+    cid3 = int(re.search(r'name="challenge_id"\s+value="(\d+)"', res_req3.get_data(as_text=True)).group(1))
+    otp3 = re.search(r'class="demo-code">(\d{6})<', res_req3.get_data(as_text=True)).group(1)
+    res_ok = client.post(f"/documents/{r_new['document_id']}/iban-change", data={"csrf_token": tok, "step": "verify", "challenge_id": cid3, "otp": otp3}, follow_redirects=True)
+    assert "Trusted IBAN updated" in res_ok.get_data(as_text=True)
+
+    res_rch = client.post(f"/documents/{r_new['document_id']}/recheck", data={"csrf_token": tok}, follow_redirects=True)
+    assert "PENDING_APPROVAL" in res_rch.get_data(as_text=True)
+    res_app = client.post(f"/documents/{r_new['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
+    assert "APPROVED" in res_app.get_data(as_text=True)
+    assert (settings.outbox_dir / f"payment_doc_{r_new['document_id']}.json").exists()
+
+
+def test_xss_escaping_and_bad_or_oversized_uploads(seeded_db: Path, tmp_path: Path) -> None:
+    xss_pdf = tmp_path / "xss.pdf"
+    _make_iban_invoice_pdf(xss_pdf, "XSS-1", OLD_IBAN, include_xss=True)
+    ext = _invoice_ext("XSS-1", OLD_IBAN)
+    assert ext.invoice is not None
+    ext.invoice.payment_reference = ModelExtractedField(
+        value="<script>alert(1)</script>",
+        evidence="<script>alert(1)</script>",
+        page=1,
+    )
+    r_xss = process_document(xss_pdf, db_path=seeded_db, extractor=_SingleResultExtractor(ext), as_of=date(2026, 12, 26))
+
+    app, _ = _make_test_app(seeded_db, tmp_path, max_pdf_bytes=1024)
+    client = app.test_client()
+    _login(client, "alice", "approver-pass-test")
+
+    detail_html = client.get(f"/documents/{r_xss['document_id']}").get_data(as_text=True)
+    assert "<script>alert(1)</script>" not in detail_html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in detail_html
+
+    # Bad non-PDF upload refused
+    tok = _extract_csrf(client.get("/").get_data(as_text=True))
+    res_bad = client.post("/upload", data={"csrf_token": tok, "pdf_file": (io.BytesIO(b"hello"), "evil.txt")}, content_type="multipart/form-data", follow_redirects=True)
+    assert "only .pdf files" in res_bad.get_data(as_text=True).lower()
+
+    # Oversized upload rejected with HTTP 413
+    res_big = client.post("/upload", data={"csrf_token": tok, "pdf_file": (io.BytesIO(b"%PDF-1.4\n" + b"0" * 2048), "big.pdf")}, content_type="multipart/form-data")
+    assert res_big.status_code == 413
