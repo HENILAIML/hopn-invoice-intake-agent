@@ -34,7 +34,7 @@
         <span class="badge badge-warn ml-xs">{{ doc.overdue_days }}d overdue</span>
       {% endif %}
     </div>
-    <div class="kpi-sub">{% if doc.overdue %}Late label only — does not block pay{% else %}Checked as of {{ doc.as_of_date }}{% endif %}</div>
+    <div class="kpi-sub">{% if doc.overdue %}Late label only{% else %}As of {{ doc.as_of_date }}{% endif %}</div>
   </div>
 
   <div class="kpi-card kpi-blue">
@@ -43,37 +43,37 @@
       {% if doc.total %}{{ (doc.currency ~ ' ') if doc.currency else '' }}{{ doc.total }}{% else %}-{% endif %}
     </div>
     <div class="kpi-sub">
-      {% if doc.extracted_iban_masked %}Bank: <span class="mono">{{ doc.extracted_iban_masked }}</span>{% else %}No bank account on file{% endif %}
+      {% if doc.extracted_iban_masked %}Bank: <span class="mono">{{ doc.extracted_iban_masked }}</span>{% else %}No bank account{% endif %}
     </div>
   </div>
 
   <div class="kpi-card kpi-indigo">
     <div class="kpi-label">Suggested Step</div>
     <div class="kpi-value kpi-value-sm">{{ doc.proposed_action|short_action if doc.proposed_action else '-' }}</div>
-    <div class="kpi-sub">{% if doc.decided_action %}Final: {{ doc.decided_action|short_action }}{% else %}Waiting for your click{% endif %}</div>
+    <div class="kpi-sub">{% if doc.decided_action %}Final: {{ doc.decided_action|short_action }}{% else %}Waiting for decision{% endif %}</div>
   </div>
 
   <div class="kpi-card {% if doc.confidence == 'High' %}kpi-blue{% elif doc.confidence == 'Medium' %}kpi-orange{% else %}kpi-red{% endif %}">
-    <div class="kpi-label">Confidence</div>
-    <div class="kpi-value kpi-value-sm">{{ doc.confidence or '-' }}</div>
-    <div class="kpi-sub">{{ check_counts.passed }} passed &middot; {{ check_counts.failed }} failed</div>
+    <div class="kpi-label">Checks</div>
+    <div class="kpi-value kpi-value-sm">{{ check_counts.passed }} / {{ check_counts.passed + check_counts.failed }}</div>
+    <div class="kpi-sub">{{ check_counts.failed }} failed &middot; {{ doc.confidence or '-' }} confidence</div>
   </div>
 </div>
 
 {% if doc.proposal_reason %}
 <div class="reason-banner">
-  <strong>Why this is suggested:</strong> {{ doc.proposal_reason }}
+  <strong>Summary:</strong> {{ doc.proposal_reason }}
 </div>
 {% endif %}
 
 <div class="grid-2">
   <div>
-    <!-- Your Decision Card (Simple, Plain-English) -->
+    <!-- Clean, Simple Decision Card -->
     {% if session.get('role') == 'approver' %}
     <div class="card">
-      <h2>Your Decision</h2>
+      <h2>Decision</h2>
       {% if doc.execution and doc.execution.status == 'FAILED' %}
-        <div class="notice">The previous step failed to save its file. Your decision is kept — click below to retry once.</div>
+        <div class="notice">Could not save the output file. Click below to retry once.</div>
         <form method="post" action="{{ url_for('action_retry_exec', doc_id=doc.id) }}">
           <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
           <button class="btn btn-primary" type="submit">Retry Saving File</button>
@@ -82,14 +82,11 @@
         <div class="decision-locked">
           <span class="badge badge-ok">Final: {{ doc.decided_action|short_action }}</span>
           <p class="muted mt-1 mb-0">
-            Decided by <strong>{{ doc.decided_by }}</strong> on <span class="mono">{{ doc.decided_at|short_ts }}</span>.
+            By <strong>{{ doc.decided_by }}</strong> ({{ doc.decided_at|short_ts }}).
             {% if doc.status == 'APPROVED' %}
-              Approved payments are permanently locked for safety.
+              Approved payments stay locked for safety.
             {% else %}
-              To edit this {{ doc.status|short_status }} document, use <strong>Fix a Value</strong> below — all checks will rerun and past history stays in Activity Log.
-            {% endif %}
-            {% if doc.execution %}
-              File status: <strong>{{ doc.execution.status }}</strong> — {{ doc.execution.result }}
+              You can edit a value below to recheck this document.
             {% endif %}
           </p>
         </div>
@@ -103,14 +100,16 @@
               {{ doc.proposed_action|short_action }}
             </button>
           </form>
+          {% if doc.status != 'PENDING_APPROVAL' %}
           <form method="post" action="{{ url_for('action_recheck', doc_id=doc.id) }}">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-            <button class="btn" type="submit">Run Checks Again</button>
+            <button class="btn" type="submit">Recheck</button>
           </form>
+          {% endif %}
         </div>
 
         <details class="override-details mt-1">
-          <summary>Choose a different option (requires a short reason)</summary>
+          <summary>Choose a different action</summary>
           <form method="post" action="{{ url_for('action_override', doc_id=doc.id) }}" class="mt-1">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div class="inline-form">
@@ -133,10 +132,10 @@
                 </div>
               </div>
               <div class="flex-grow-md">
-                <label for="override_reason">Short Reason (required)</label>
-                <input class="full-width" id="override_reason" name="reason" type="text" placeholder="Why are you picking this instead?" required>
+                <label for="override_reason">Reason (required)</label>
+                <input class="full-width" id="override_reason" name="reason" type="text" placeholder="Short reason" required>
               </div>
-              <button class="btn btn-danger" type="submit">Save Decision</button>
+              <button class="btn btn-danger" type="submit">Save</button>
             </div>
           </form>
         </details>
@@ -144,15 +143,50 @@
     </div>
     {% endif %}
 
+    <!-- Verify & Add NEW Supplier (shown ONLY when supplier is unknown) -->
+    {% if has_unknown_supplier and session.get('role') == 'approver' and doc.status != 'APPROVED' %}
+    <div class="card card-accent-orange">
+      <h2>Add New Verified Supplier</h2>
+      <p class="muted mb-1">
+        <strong>{{ doc.supplier_name or 'This supplier' }}</strong> is not on your trusted list yet.
+        Add their verified contact and valid IBAN to check and pay this bill.
+      </p>
+      <form method="post" action="{{ url_for('action_add_supplier', doc_id=doc.id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="filter-row mb-1">
+          <div class="flex-grow-sm">
+            <label for="sup_name">Supplier Name</label>
+            <input class="full-width" id="sup_name" name="supplier_name" type="text" value="{{ doc.supplier_name or '' }}" required>
+          </div>
+          <div class="flex-grow-sm">
+            <label for="sup_email">Trusted Email</label>
+            <input class="full-width" id="sup_email" name="email" type="text" placeholder="accounts@supplier.example" required>
+          </div>
+          <div class="flex-grow-sm">
+            <label for="sup_phone">Phone (optional)</label>
+            <input class="full-width" id="sup_phone" name="phone" type="text" placeholder="+31-20-000-0000">
+          </div>
+        </div>
+        <div class="filter-row">
+          <div class="flex-grow-sm">
+            <label for="sup_iban">Verified IBAN (valid check digits)</label>
+            <input class="full-width mono" id="sup_iban" name="iban" type="text" placeholder="DE97 9999 ..." required>
+          </div>
+          <div class="flex-grow-md">
+            <label for="sup_note">Verification Note</label>
+            <input class="full-width" id="sup_note" name="note" type="text" placeholder="Confirmed supplier details by callback" required>
+          </div>
+          <button class="btn btn-primary btn-sm" type="submit">Save Supplier &amp; Recheck</button>
+        </div>
+      </form>
+    </div>
+    {% endif %}
+
     <!-- Two-Step Bank Account Change — ONLY shown for bank-change letters or open IBAN mismatch -->
     {% if has_iban_change_flow and session.get('role') == 'approver' %}
     <div class="card card-accent-orange">
       <h2>Bank Account Change (Two-Step Check)</h2>
-      <p class="muted mb-1">
-        This document requests or shows a different bank account.
-        Before updating our saved record, you must <strong>(1) call the supplier's known contact</strong> and
-        <strong>(2) confirm a 6-digit OTP code</strong>.
-      </p>
+      <p class="muted mb-1">Call the supplier's known contact and confirm a 6-digit OTP before changing the saved account.</p>
       <div class="account-compare mb-1">
         <div>
           <span class="kpi-label">Saved Account</span>
@@ -160,7 +194,7 @@
         </div>
         <span class="flow-arrow">&rarr;</span>
         <div>
-          <span class="kpi-label">New Account on Document</span>
+          <span class="kpi-label">New Account</span>
           <div class="mono mt-xs">{{ verified_iban_masked }}</div>
         </div>
       </div>
@@ -168,63 +202,56 @@
     </div>
     {% endif %}
 
-    <!-- Sent Output / Action File (shown after approval/action generates a local file) -->
+    <!-- Sent Output File -->
     {% if output_filename %}
     <div class="card">
       <div class="gap-row flex-between mb-1">
         <h2 class="mb-0">Sent Output File</h2>
         <a class="btn btn-primary btn-sm" href="{{ url_for('document_output_file', doc_id=doc.id) }}">Download JSON</a>
       </div>
-      <p class="muted mb-1">
-        Saved locally as <span class="mono">{{ output_filename }}</span> (mock only — nothing leaves this computer; bank account masked).
-      </p>
+      <p class="muted mb-1"><span class="mono">{{ output_filename }}</span> (local mock file — bank account masked).</p>
       <pre class="code-preview">{{ output_preview }}</pre>
     </div>
     {% endif %}
 
-    <!-- Issues Found -->
+    <!-- Issues Found (only shown prominently when there are issues) -->
+    {% if findings %}
     <div class="card">
       <h2>Issues Found <span class="muted">({{ findings|length }})</span></h2>
-      {% if not findings %}
-        <p class="muted mb-0">No issues found — everything on this document looks clean.</p>
-      {% else %}
-        {% for f in findings %}
-        <div class="finding-item">
-          <div class="gap-row">
-            <span class="badge {% if f.resolved %}badge-ok{% else %}badge-bad{% endif %}">{{ 'Resolved' if f.resolved else 'Needs Review' }}</span>
-            <span class="badge badge-muted">{{ f.severity|title }}</span>
-            <strong>{{ f.code.replace('_', ' ')|title }}</strong>
-          </div>
-          <p class="mt-1 mb-0">{{ f.message }}</p>
-          {% if f.evidence %}<p class="muted mono mt-xs mb-0">Quote: {{ f.evidence }}</p>{% endif %}
-          {% if f.resolved %}
-            <p class="muted mt-xs mb-0">Marked resolved by {{ f.resolved_by }}: {{ f.resolution_note }}</p>
-          {% elif f.code == 'iban_mismatch' %}
-            <div class="notice mt-1 mb-0">
-              A note alone cannot approve a changed bank account. Complete the two-step OTP check above, then run checks again.
-            </div>
-          {% elif session.get('role') == 'approver' and not doc.decided_action %}
-            <form class="inline-form mt-1" method="post" action="{{ url_for('action_resolve_finding', doc_id=doc.id, finding_id=f.id) }}">
-              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-              <input class="input-note-wide" type="text" name="note" placeholder="Write a short note to resolve" required>
-              <button class="btn btn-sm" type="submit">Mark Resolved</button>
-            </form>
-          {% endif %}
+      {% for f in findings %}
+      <div class="finding-item">
+        <div class="gap-row">
+          <span class="badge {% if f.resolved %}badge-ok{% else %}badge-bad{% endif %}">{{ 'Resolved' if f.resolved else 'Open' }}</span>
+          <strong>{{ f.code.replace('_', ' ')|title }}</strong>
         </div>
-        {% endfor %}
-      {% endif %}
-    </div>
-
-    <!-- Fix a Value (Corrections stored beside original; allowed on Pending/Flagged/Needs Info/Rejected/On Hold/Waiting) -->
-    {% if corrections or (session.get('role') == 'approver' and doc.status not in ('APPROVED', 'FAILED') and editable_fields) %}
-    <div class="card">
-      <h2>Fix a Value</h2>
-      {% if doc.status in ('REJECTED', 'ON_HOLD', 'AWAITING_SUPPLIER') %}
-      <div class="notice mb-1">
-        This document is currently <strong>{{ doc.status|short_status }}</strong>. Saving a fix below keeps the full past history, reruns all automatic checks, and returns it to review. All issues must still be fixed or resolved before approving payment.
+        <p class="mt-1 mb-0">{{ f.message }}</p>
+        {% if f.resolved %}
+          <p class="muted mt-xs mb-0">Resolved by {{ f.resolved_by }}: {{ f.resolution_note }}</p>
+        {% elif f.code == 'iban_mismatch' %}
+          <p class="muted mt-xs mb-0">Use the two-step OTP check above, then click Recheck.</p>
+        {% elif f.code == 'unknown_supplier' %}
+          <p class="muted mt-xs mb-0">Add this supplier above, or resolve with a note if you are only rejecting.</p>
+        {% elif session.get('role') == 'approver' and not doc.decided_action %}
+          <form class="inline-form mt-1" method="post" action="{{ url_for('action_resolve_finding', doc_id=doc.id, finding_id=f.id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input class="input-note-wide" type="text" name="note" placeholder="Short note to resolve" required>
+            <button class="btn btn-sm" type="submit">Resolve</button>
+          </form>
+        {% endif %}
       </div>
-      {% else %}
-      <p class="muted mb-1">If a value was read wrong, save a fix here. The original value is kept safely in history, and checks rerun automatically.</p>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    <!-- Edit Details & Save (always open on Rejected/On Hold/Waiting; neatly collapsed on clean bills) -->
+    {% if corrections or (session.get('role') == 'approver' and doc.status not in ('APPROVED', 'FAILED') and editable_fields) %}
+    <details class="card card-details" {% if doc.status in ('REJECTED', 'ON_HOLD', 'AWAITING_SUPPLIER') or corrections %}open{% endif %}>
+      <summary class="card-summary">
+        <span>Fix a Value</span>
+        <span class="muted">{% if corrections %}{{ corrections|length }} edit(s){% else %}Edit &amp; recheck{% endif %}</span>
+      </summary>
+      {% if doc.status in ('REJECTED', 'ON_HOLD', 'AWAITING_SUPPLIER') %}
+      <p class="muted mb-1">Saving a fix keeps full past history, reruns all checks, and returns this bill to review.</p>
       {% endif %}
       {% if corrections %}
       <table class="mb-1">
@@ -264,25 +291,25 @@
           </div>
         </div>
         <div>
-          <label for="new_value">Correct Value</label>
+          <label for="new_value">New Value</label>
           <input id="new_value" name="new_value" type="text" required>
         </div>
         <div class="flex-grow-sm">
           <label for="cor_reason">Reason</label>
-          <input class="full-width" id="cor_reason" name="reason" type="text" placeholder="Why are you changing this?" required>
+          <input class="full-width" id="cor_reason" name="reason" type="text" placeholder="Why?" required>
         </div>
         <button class="btn btn-primary btn-sm" type="submit">Save Fix &amp; Recheck</button>
       </form>
       {% endif %}
-    </div>
+    </details>
     {% endif %}
   </div>
 
-  <!-- Right Column: Redacted Preview & Key Details -->
+  <!-- Right Column: Clean Redacted Preview & Key Details -->
   <div>
     <div class="card">
-      <h2>Document Preview (Page {{ preview_page }})</h2>
-      <p class="muted mb-1">Bank account numbers are permanently blacked out in this preview for safety.</p>
+      <h2>Preview (Page {{ preview_page }})</h2>
+      <p class="muted mb-1">Bank account numbers are blacked out automatically.</p>
       <img class="preview-img" alt="Redacted PDF page preview"
            src="{{ url_for('document_preview', doc_id=doc.id, page_num=preview_page, field=selected_field) }}">
       <div class="gap-row mt-1">
@@ -297,16 +324,17 @@
       </div>
     </div>
 
-    <div class="card card-flush">
-      <div class="card-header">
-        <h2>Extracted Details <span class="muted">({{ fields|length }})</span></h2>
-      </div>
+    <details class="card card-details">
+      <summary class="card-summary">
+        <span>Extracted Details</span>
+        <span class="muted">{{ fields|length }} fields</span>
+      </summary>
       <div class="table-scroll">
         {% if not fields %}
           <p class="muted empty-pad">No details extracted yet.</p>
         {% else %}
         <table>
-          <thead><tr><th>Field</th><th>Value</th><th>Verified</th><th>Box</th></tr></thead>
+          <thead><tr><th>Field</th><th>Value</th><th>OK</th><th>Box</th></tr></thead>
           <tbody>
             {% for fld in fields %}
             <tr>
@@ -317,13 +345,10 @@
               <td class="mono">{{ fld.value }}</td>
               <td>
                 {% if fld.verified %}<span class="badge badge-ok">Yes</span>{% else %}<span class="badge badge-bad">No</span>{% endif %}
-                {% if fld.uncertain %}<span class="badge badge-warn">Uncertain</span>{% endif %}
               </td>
               <td>
                 {% if fld.location and fld.page and not fld.is_iban %}
                   <a class="btn btn-sm" href="{{ url_for('document_detail', doc_id=doc.id, page=fld.page, highlight=fld.key) }}">p{{ fld.page }}</a>
-                {% elif fld.is_iban %}
-                  <span class="muted">Hidden</span>
                 {% else %}
                   <span class="muted">-</span>
                 {% endif %}
@@ -334,39 +359,37 @@
         </table>
         {% endif %}
       </div>
-    </div>
-  </div>
-</div>
+    </details>
 
-<!-- Automatic Checks -->
-<div class="card card-flush">
-  <div class="card-header">
-    <h2>Automatic Checks</h2>
-    <div class="check-summary-strip mb-0">
-      <span class="badge badge-ok">{{ check_counts.passed }} Passed</span>
-      {% if check_counts.failed %}<span class="badge badge-bad">{{ check_counts.failed }} Failed</span>{% endif %}
-      {% if check_counts.not_run %}<span class="badge badge-muted">{{ check_counts.not_run }} Skipped</span>{% endif %}
-    </div>
-  </div>
-  <div class="table-scroll">
-    <table>
-      <thead><tr><th>Check</th><th>Result</th><th>Expected</th><th>Found</th><th>Notes</th></tr></thead>
-      <tbody>
-        {% for c in checks %}
-        <tr>
-          <td><strong>{{ c.name.replace('_', ' ')|title }}</strong></td>
-          <td>
-            {% if c.status == 'PASSED' %}<span class="badge badge-ok">Passed</span>
-            {% elif c.status == 'FAILED' %}<span class="badge badge-bad">Failed</span>
-            {% else %}<span class="badge badge-muted">Skipped</span>{% endif %}
-          </td>
-          <td class="mono">{{ c.expected }}</td>
-          <td class="mono">{{ c.found }}</td>
-          <td class="muted">{{ c.detail }}</td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+    <details class="card card-details">
+      <summary class="card-summary">
+        <span>Automatic Checks</span>
+        <span class="check-summary-strip mb-0">
+          <span class="badge badge-ok">{{ check_counts.passed }} Passed</span>
+          {% if check_counts.failed %}<span class="badge badge-bad">{{ check_counts.failed }} Failed</span>{% endif %}
+          {% if check_counts.not_run %}<span class="badge badge-muted">{{ check_counts.not_run }} Skipped</span>{% endif %}
+        </span>
+      </summary>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>Check</th><th>Result</th><th>Expected</th><th>Found</th></tr></thead>
+          <tbody>
+            {% for c in checks %}
+            <tr>
+              <td><strong>{{ c.name.replace('_', ' ')|title }}</strong></td>
+              <td>
+                {% if c.status == 'PASSED' %}<span class="badge badge-ok">Passed</span>
+                {% elif c.status == 'FAILED' %}<span class="badge badge-bad">Failed</span>
+                {% else %}<span class="badge badge-muted">Skipped</span>{% endif %}
+              </td>
+              <td class="mono">{{ c.expected }}</td>
+              <td class="mono">{{ c.found }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </details>
   </div>
 </div>
 {% endblock %}

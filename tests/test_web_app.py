@@ -533,3 +533,91 @@ def test_edit_after_reject_on_hold_waiting_keeps_approved_locked(
     res_final = client.post(f"/documents/{r4['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
     assert "APPROVED" in res_final.get_data(as_text=True)
     assert (settings.outbox_dir / f"payment_doc_{r4['document_id']}.json").exists()
+
+
+def test_add_new_verified_supplier_unlocks_payment_and_blocks_duplicates(
+    seeded_db: Path, tmp_path: Path
+) -> None:
+    """Unknown supplier invoice is flagged until verified & added with valid IBAN, then pays cleanly.
+    Existing suppliers cannot be overwritten via /add-supplier.
+    """
+    new_sup_iban = "DE97999900001111222233"  # valid ISO 13616 synthetic check digits
+    pdf = tmp_path / "new_supplier.pdf"
+    doc = fitz.open()
+    page = doc.new_page()
+    for i, ln in enumerate([
+        "INVOICE",
+        "Supplier: Meridian Test Supply GmbH",
+        "Invoice Number: MS-100",
+        "Invoice Date: 2026-12-20",
+        "Due Date: 2027-01-20",
+        "Currency: EUR",
+        f"IBAN: {new_sup_iban}",
+        "Subtotal: EUR 100.00",
+        "VAT (21%): EUR 21.00",
+        "Total: EUR 121.00",
+    ]):
+        page.insert_text((50, 72 + i * 18), ln, fontsize=10)
+    doc.save(str(pdf))
+    doc.close()
+
+    def _f(v, q):
+        return ModelExtractedField(value=v, evidence=q, page=1)
+
+    ext = ModelExtractionResult(
+        document_type="invoice",
+        document_type_evidence="INVOICE",
+        document_type_page=1,
+        invoice=ModelInvoiceFields(
+            supplier_name=_f("Meridian Test Supply GmbH", "Supplier: Meridian Test Supply GmbH"),
+            invoice_number=_f("MS-100", "Invoice Number: MS-100"),
+            invoice_date=_f("2026-12-20", "Invoice Date: 2026-12-20"),
+            due_date=_f("2027-01-20", "Due Date: 2027-01-20"),
+            currency=_f("EUR", "Currency: EUR"),
+            iban=_f(new_sup_iban, f"IBAN: {new_sup_iban}"),
+            subtotal=_f("100.00", "Subtotal: EUR 100.00"),
+            vat_amount=_f("21.00", "VAT (21%): EUR 21.00"),
+            total=_f("121.00", "Total: EUR 121.00"),
+        ),
+    )
+    res = process_document(pdf, db_path=seeded_db, extractor=_SingleResultExtractor(ext), as_of=date(2026, 12, 26))
+    assert res["status"] == "FLAGGED"
+
+    app, settings = _make_test_app(seeded_db, tmp_path)
+    client = app.test_client()
+    _login(client, "alice", "approver-pass-test")
+    tok = _extract_csrf(client.get(f"/documents/{res['document_id']}").get_data(as_text=True))
+
+    # Detail page displays 'Add New Verified Supplier'
+    assert "Add New Verified Supplier" in client.get(f"/documents/{res['document_id']}").get_data(as_text=True)
+
+    # 1. Invalid IBAN refused
+    r_bad_iban = client.post(
+        f"/documents/{res['document_id']}/add-supplier",
+        data={"csrf_token": tok, "supplier_name": "Meridian Test Supply GmbH", "email": "ap@meridian.example", "iban": "NL00DEMO0000000000", "note": "checked"},
+        follow_redirects=True,
+    )
+    assert "Invalid IBAN" in r_bad_iban.get_data(as_text=True)
+
+    # 2. Cannot overwrite existing trusted supplier
+    r_dup_sup = client.post(
+        f"/documents/{res['document_id']}/add-supplier",
+        data={"csrf_token": tok, "supplier_name": "Northstar Components Ltd", "email": "evil@x.example", "iban": new_sup_iban, "note": "overwrite"},
+        follow_redirects=True,
+    )
+    assert "already exists" in r_dup_sup.get_data(as_text=True)
+
+    # 3. Valid new supplier -> adds, rechecks -> PENDING_APPROVAL -> approve writes payment JSON
+    r_add = client.post(
+        f"/documents/{res['document_id']}/add-supplier",
+        data={"csrf_token": tok, "supplier_name": "Meridian Test Supply GmbH", "email": "ap@meridian.example", "phone": "+49-30-000-0000", "iban": new_sup_iban, "note": "Verified by callback"},
+        follow_redirects=True,
+    )
+    html_add = r_add.get_data(as_text=True)
+    assert "Added verified supplier" in html_add
+    assert "PENDING_APPROVAL" in html_add
+    assert new_sup_iban not in html_add
+
+    r_pay = client.post(f"/documents/{res['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
+    assert "APPROVED" in r_pay.get_data(as_text=True)
+    assert (settings.outbox_dir / f"payment_doc_{res['document_id']}.json").exists()

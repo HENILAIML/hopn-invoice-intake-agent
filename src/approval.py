@@ -720,3 +720,87 @@ def update_trusted_supplier_iban(
         "Direct single-step trusted-IBAN update is disabled to prevent bypassing verification. "
         "Use the two-step OTP flow (cli.py update-iban, or iban-request followed by iban-verify)."
     )
+
+
+def add_trusted_supplier(
+    db_path: Path,
+    *,
+    supplier_name: str,
+    email: str,
+    phone: str | None = None,
+    iban: str,
+    user: str,
+    note: str,
+    document_id: int | None = None,
+) -> dict[str, Any]:
+    """Add a NEW verified trusted supplier to SQLite (never overwrites an existing supplier).
+
+    Requires a non-empty name, contact email, valid ISO 13616 IBAN check digits, reviewer
+    name, and verification note. Logs SUPPLIER_ADDED to the immutable audit log with only
+    the masked IBAN. Existing suppliers must use two-step OTP verification to change IBAN.
+    """
+    from src.checks import mask_iban
+
+    name_clean = _assert_not_blank(supplier_name, "Supplier name")
+    email_clean = _assert_not_blank(email, "Trusted supplier email")
+    if "@" not in email_clean or "." not in email_clean.split("@")[-1]:
+        raise ApprovalError("Please enter a valid trusted supplier email address.")
+    reviewer = _assert_not_blank(user, "Approver name")
+    note_clean = _assert_not_blank(note, "Verification note")
+    norm_sup = normalize_supplier_name(name_clean)
+    if not norm_sup:
+        raise ApprovalError("Supplier name must contain letters or digits.")
+
+    iban_norm = normalize_iban(iban)
+    valid_iban, iban_reason = validate_iban_stdnum(iban_norm)
+    if not valid_iban:
+        raise ApprovalError(f"Invalid IBAN: {iban_reason}")
+
+    phone_clean = (phone or "").strip() or None
+    now = utc_now_iso()
+    conn = connect(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            "SELECT id, name FROM trusted_suppliers WHERE normalized_name = ? LIMIT 1",
+            (norm_sup,),
+        ).fetchone()
+        if existing is not None:
+            raise ApprovalError(
+                f"Supplier {existing['name']!r} already exists. "
+                "Existing suppliers cannot be overwritten — use the two-step OTP IBAN change flow instead."
+            )
+        cur = conn.execute(
+            """
+            INSERT INTO trusted_suppliers (
+                name, normalized_name, email, phone, trusted_iban,
+                updated_at, updated_by, update_note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (name_clean, norm_sup, email_clean, phone_clean, iban_norm, now, reviewer, note_clean),
+        )
+        sup_id = int(cur.lastrowid)
+        masked = mask_iban(iban_norm)
+        append_audit(
+            conn,
+            document_id=document_id,
+            event_type="SUPPLIER_ADDED",
+            approver_name=reviewer,
+            decision="ADD_SUPPLIER",
+            override_reason=note_clean,
+            details={"supplier_id": sup_id, "supplier_name": name_clean, "iban_masked": masked},
+        )
+        conn.execute("COMMIT")
+        return {
+            "supplier_id": sup_id,
+            "name": name_clean,
+            "email": email_clean,
+            "phone": phone_clean,
+            "iban_masked": masked,
+        }
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()

@@ -61,6 +61,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from src.approval import (
     ALLOWED_ACTIONS,
     ApprovalError,
+    add_trusted_supplier,
     approve_document,
     correct_field,
     override_document,
@@ -770,6 +771,10 @@ def create_app(
         else:
             editable_fields = []
 
+        has_unknown_supplier = any(
+            f.get("code") == "unknown_supplier" and not f.get("resolved")
+            for f in masked_findings
+        )
         return render_template(
             "detail.html",
             doc=doc,
@@ -783,6 +788,7 @@ def create_app(
             selected_field=selected_field,
             preview_page=preview_page,
             has_iban_change_flow=has_iban_change_flow,
+            has_unknown_supplier=has_unknown_supplier,
             iban_field_label=iban_field_label,
             old_trusted_iban_masked=old_trusted_iban_masked,
             verified_iban_masked=mask_iban(verified_iban) if verified_iban else None,
@@ -954,6 +960,38 @@ def create_app(
         try:
             res = recheck_document(cfg.db_path, doc_id, user=session["user"])
             flash(f"Rechecked: {res['old_status']} -> {res['new_status']} ({res['new_proposed_action']}).", "success")
+        except ApprovalError as exc:
+            flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+        return redirect(url_for("document_detail", doc_id=doc_id))
+
+    @app.route("/documents/<int:doc_id>/add-supplier", methods=["POST"])
+    @_require_approver
+    def action_add_supplier(doc_id: int):
+        """Verify and add a NEW supplier from a flagged invoice, then rerun all checks."""
+        doc = get_document(cfg.db_path, doc_id)
+        if doc is None:
+            abort(404)
+        supplier_name = (request.form.get("supplier_name") or doc.get("supplier_name") or "").strip()
+        email = (request.form.get("email") or "").strip()
+        phone = (request.form.get("phone") or "").strip() or None
+        iban = (request.form.get("iban") or "").strip()
+        note = (request.form.get("note") or "").strip()
+        try:
+            added = add_trusted_supplier(
+                cfg.db_path,
+                supplier_name=supplier_name,
+                email=email,
+                phone=phone,
+                iban=iban,
+                user=session["user"],
+                note=note,
+                document_id=doc_id,
+            )
+            msg = f"Added verified supplier {added['name']} ({added['iban_masked']})."
+            if doc.get("decided_action") is None:
+                rch = recheck_document(cfg.db_path, doc_id, user=session["user"])
+                msg += f" Rechecked: {rch['new_status']} ({rch['new_proposed_action']})."
+            flash(mask_ibans_in_text(msg), "success")
         except ApprovalError as exc:
             flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
         return redirect(url_for("document_detail", doc_id=doc_id))
