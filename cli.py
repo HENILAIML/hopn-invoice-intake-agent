@@ -23,7 +23,7 @@ from src.approval import (
 )
 from src.config import PROJECT_ROOT, Settings
 from src.db import get_audit_log, get_document, init_db, list_documents, seed_trusted_suppliers
-from src.executor import ExecutionRefusedError
+from src.executor import ExecutionFailedError, ExecutionRefusedError, retry_execution
 from src.extractor import GeminiExtractor, ReplayExtractor
 from src.mongo_logger import MongoRunLogger
 from src.pipeline import process_path
@@ -129,7 +129,10 @@ def cmd_show(args: argparse.Namespace) -> int:
     if doc["decided_action"]:
         print(f"  Decided:   {doc['decided_action']} by {doc['decided_by']} at {doc['decided_at']}")
     if doc["execution"]:
-        print(f"  Executed:  {doc['execution']['result']} at {doc['execution']['executed_at']}")
+        print(
+            f"  Executed:  [{doc['execution'].get('status', 'SUCCEEDED')}] "
+            f"{doc['execution']['result']} at {doc['execution']['executed_at']}"
+        )
 
     if doc["findings"]:
         print("\nFindings:")
@@ -186,7 +189,7 @@ def cmd_approve(args: argparse.Namespace) -> int:
             outbox_dir=settings.outbox_dir,
             hold_dir=settings.hold_dir,
         )
-    except (ApprovalError, ExecutionRefusedError) as exc:
+    except (ApprovalError, ExecutionRefusedError, ExecutionFailedError) as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 1
     print(
@@ -209,7 +212,7 @@ def cmd_override(args: argparse.Namespace) -> int:
             outbox_dir=settings.outbox_dir,
             hold_dir=settings.hold_dir,
         )
-    except (ApprovalError, ExecutionRefusedError) as exc:
+    except (ApprovalError, ExecutionRefusedError, ExecutionFailedError) as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 1
     print(
@@ -217,6 +220,22 @@ def cmd_override(args: argparse.Namespace) -> int:
         f"({res['old_status']} -> {res['new_status']}) by {res['approver']}"
     )
     print(f"Execution: {res['execution']['result']}")
+    return 0
+
+
+def cmd_retry_exec(args: argparse.Namespace) -> int:
+    settings = Settings.from_env(db_path=Path(args.db) if args.db else None)
+    try:
+        res = retry_execution(
+            settings.db_path,
+            args.id,
+            outbox_dir=settings.outbox_dir,
+            hold_dir=settings.hold_dir,
+        )
+    except (ExecutionRefusedError, ExecutionFailedError) as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 1
+    print(f"Retried execution for document #{res['document_id']}: {res['result']}")
     return 0
 
 
@@ -332,6 +351,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ovr.add_argument("--user", required=True)
     p_ovr.add_argument("--reason", required=True)
     p_ovr.set_defaults(func=cmd_override)
+
+    p_rty = sub.add_parser("retry-exec", help="Retry a FAILED execution for an existing approval (never twice).")
+    p_rty.add_argument("id", type=int)
+    p_rty.set_defaults(func=cmd_retry_exec)
 
     p_res = sub.add_parser("resolve-finding", help="Resolve one finding with a written note.")
     p_res.add_argument("id", type=int)

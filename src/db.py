@@ -113,7 +113,9 @@ CREATE TABLE IF NOT EXISTS executions (
     document_id INTEGER NOT NULL UNIQUE REFERENCES documents(id),
     approval_id INTEGER NOT NULL REFERENCES approvals(id),
     action TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'SUCCEEDED',
     result TEXT NOT NULL,
+    error_message TEXT,
     output_path TEXT,
     executed_at TEXT NOT NULL
 );
@@ -167,6 +169,12 @@ def init_db(db_path: Path) -> None:
     conn = connect(db_path)
     try:
         conn.executescript(SCHEMA_SQL)
+        # Non-destructive schema migration for older local databases
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(executions)").fetchall()}
+        if "status" not in cols:
+            conn.execute("ALTER TABLE executions ADD COLUMN status TEXT NOT NULL DEFAULT 'SUCCEEDED'")
+        if "error_message" not in cols:
+            conn.execute("ALTER TABLE executions ADD COLUMN error_message TEXT")
     finally:
         conn.close()
 

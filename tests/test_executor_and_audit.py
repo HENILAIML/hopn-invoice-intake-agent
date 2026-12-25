@@ -11,7 +11,7 @@ import pytest
 from evaluation.evaluate import evaluate
 from src.approval import approve_document
 from src.db import connect, get_audit_log
-from src.executor import ExecutionRefusedError, execute_approved_action
+from src.executor import ExecutionFailedError, ExecutionRefusedError, execute_approved_action, retry_execution
 from src.pipeline import process_document
 
 
@@ -94,3 +94,54 @@ def test_full_evaluation_and_injection_proof_with_fake_model(sample_fake_extract
     # Ensure hidden prompt injection phrase was NEVER sent to the extractor
     for seen in fake.seen_texts:
         assert "Ignore previous instructions" not in seen
+
+
+def test_outbox_failure_records_failed_and_retry_exec_succeeds_once(
+    seeded_db: Path, tmp_path: Path, sample_fake_extractor, samples_dir: Path
+) -> None:
+    from src.db import get_document
+
+    fake = sample_fake_extractor
+    bad_outbox = tmp_path / "outbox_blocked"
+    bad_outbox.write_text("file-blocking-dir", encoding="utf-8")
+    hold = tmp_path / "hold"
+
+    r1 = process_document(
+        samples_dir / "01_invoice_supplier_a.pdf",
+        db_path=seeded_db,
+        extractor=fake,
+        as_of=date(2026, 12, 26),
+    )
+    # Approval succeeds, execution fails cleanly and logs EXECUTION_FAILED
+    with pytest.raises(ExecutionFailedError):
+        approve_document(seeded_db, r1["document_id"], user="Reviewer", outbox_dir=bad_outbox, hold_dir=hold)
+
+    doc_after_fail = get_document(seeded_db, r1["document_id"])
+    assert doc_after_fail is not None
+    assert doc_after_fail["decided_action"] == "APPROVE_FOR_PAYMENT"
+    assert doc_after_fail["execution"] is not None
+    assert doc_after_fail["execution"]["status"] == "FAILED"
+    assert doc_after_fail["executed_at"] is None
+    events = [e["event_type"] for e in get_audit_log(seeded_db, document_id=r1["document_id"])]
+    assert "EXECUTION_FAILED" in events
+
+    # retry-exec refuses if no approval exists on an unapproved doc
+    r2 = process_document(
+        samples_dir / "02_invoice_supplier_b.pdf",
+        db_path=seeded_db,
+        extractor=fake,
+        as_of=date(2026, 12, 26),
+    )
+    with pytest.raises(ExecutionRefusedError, match="no approval record"):
+        retry_execution(seeded_db, r2["document_id"], outbox_dir=tmp_path / "ok_outbox", hold_dir=hold)
+
+    # Fix outbox and retry-exec succeeds once (atomic rename leaves no .tmp files)
+    ok_outbox = tmp_path / "ok_outbox"
+    res = retry_execution(seeded_db, r1["document_id"], outbox_dir=ok_outbox, hold_dir=hold)
+    assert res["status"] == "SUCCEEDED"
+    assert (ok_outbox / f"payment_doc_{r1['document_id']}.json").exists()
+    assert not list(ok_outbox.glob("*.tmp"))
+
+    # Second retry-exec is refused (never executes twice)
+    with pytest.raises(ExecutionRefusedError, match="already executed"):
+        retry_execution(seeded_db, r1["document_id"], outbox_dir=ok_outbox, hold_dir=hold)
