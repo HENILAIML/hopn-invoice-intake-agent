@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
@@ -76,8 +77,27 @@ class Settings:
         return bool(self.mongodb_uri)
 
 
+def _extract_mongo_sensitive_parts(uri: str) -> list[str]:
+    """Extract URI, hostname, username, and password from a MongoDB URI for redaction."""
+    parts: list[str] = []
+    if not uri:
+        return parts
+    parts.append(uri)
+    try:
+        parsed = urlparse(uri)
+        if parsed.hostname:
+            parts.append(parsed.hostname)
+        if parsed.password:
+            parts.append(parsed.password)
+        if parsed.username:
+            parts.append(parsed.username)
+    except Exception:
+        pass
+    return parts
+
+
 def redact_secrets(text: str, settings: Settings | None = None) -> str:
-    """Scrub known secret values from strings before logging or saving errors."""
+    """Scrub known secret values (including MongoDB host/creds) before logging or saving errors."""
     if not text:
         return text
     redacted = text
@@ -86,12 +106,15 @@ def redact_secrets(text: str, settings: Settings | None = None) -> str:
         if settings.gemini_api_key:
             secrets_to_hide.append(settings.gemini_api_key)
         if settings.mongodb_uri:
-            secrets_to_hide.append(settings.mongodb_uri)
-    for env_key in ("GEMINI_API_KEY", "MONGODB_URI"):
-        val = os.getenv(env_key, "").strip()
-        if val:
-            secrets_to_hide.append(val)
-    for secret in secrets_to_hide:
-        if len(secret) >= 6:
+            secrets_to_hide.extend(_extract_mongo_sensitive_parts(settings.mongodb_uri))
+    env_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if env_key:
+        secrets_to_hide.append(env_key)
+    env_mongo = os.getenv("MONGODB_URI", "").strip()
+    if env_mongo:
+        secrets_to_hide.extend(_extract_mongo_sensitive_parts(env_mongo))
+    # Redact longest strings first so full URIs are replaced cleanly before substrings.
+    for secret in sorted(set(secrets_to_hide), key=len, reverse=True):
+        if len(secret) >= 4:
             redacted = redacted.replace(secret, "[REDACTED]")
     return redacted

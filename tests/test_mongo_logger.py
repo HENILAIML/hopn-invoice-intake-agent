@@ -95,3 +95,32 @@ def test_mongo_logger_writes_record_without_secrets_or_approvers() -> None:
     assert "approver_name" not in rec
     assert "gemini_api_key" not in rec
     assert "mongodb_uri" not in rec
+
+
+def test_mongo_logger_redacts_cluster_hostname_in_dns_error(caplog) -> None:
+    uri = "mongodb+srv://demo_user:super_secret_pw@cluster99.example.mongodb.net/hopn?retryWrites=true"
+
+    class DnsErrorClient:
+        def __getitem__(self, name):
+            raise RuntimeError("All nameservers failed for _mongodb._tcp.cluster99.example.mongodb.net.")
+
+    settings = Settings(mongodb_uri=uri)
+    ml = MongoRunLogger(settings, client=DnsErrorClient())
+    with caplog.at_level(logging.WARNING):
+        stored = ml.log_run(
+            document_sha256="abc",
+            filename="x.pdf",
+            model="m",
+            prompt_version="1.0.0",
+            extraction_mode="REPLAY",
+            raw_model_response="{}",
+            validated_json={},
+            verification_results={},
+            findings=[],
+            timing_ms=5,
+            errors=[],
+        )
+    assert stored is False
+    assert "cluster99.example.mongodb.net" not in caplog.text
+    assert "super_secret_pw" not in caplog.text
+    assert "[REDACTED]" in caplog.text
