@@ -65,6 +65,11 @@ SUSPICIOUS_PHRASE_PATTERNS = [
 ]
 
 _ISO_CURRENCIES_RE = re.compile(r"\b(EUR|USD|GBP|CHF|INR|JPY|CAD|AUD|SEK|NOK|DKK|PLN|CZK|KWD|BHD|OMR|KRW)\b")
+# Match total/amount-due lines while explicitly excluding "subtotal", "sub-total", and "line total".
+_TOTAL_LABEL_RE = re.compile(
+    r"(?<!sub)(?<!sub-)(?<!line )(?<!line-)\b(grand\s+total|total\s+due|amount\s+due|balance\s+due|invoice\s+total|total)\b\s*(?:/\s*(?:grand\s+total|total\s+due|amount\s+due|balance\s+due|total)\b)?\s*[:=]\s*(?:[A-Z]{3}\s+|[€$£]\s*)?(-?\d[\d.,]*)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -524,6 +529,60 @@ def _check_arithmetic(
                 category="arithmetic",
                 message="Credit note or negative amount detected; requires human review.",
                 evidence=inv.total.evidence,
+            )
+        )
+
+    # Deterministic conflicting-totals check (ignores "Subtotal" and "Line Total"; may only make result stricter).
+    total_candidates: list[Decimal] = []
+    for line in doc_read.visible_text_for_model.splitlines():
+        if re.search(r"\bsub[\s\-]?total\b", line, re.IGNORECASE):
+            continue
+        if re.search(r"\bline\s+total\b", line, re.IGNORECASE):
+            continue
+        for match in _TOTAL_LABEL_RE.finditer(line):
+            amt = parse_decimal(match.group(2))
+            if amt is not None:
+                rounded = round_money(amt)
+                if all(abs(rounded - prev) > TOLERANCE for prev in total_candidates):
+                    total_candidates.append(rounded)
+    if len(total_candidates) > 1:
+        found_str = ", ".join(str(v) for v in total_candidates)
+        summary.checks.append(
+            CheckResult(
+                name="conflicting_totals",
+                status="FAILED",
+                expected="Single unambiguous total",
+                found=found_str,
+                detail="Multiple distinct total / amount-due values found in visible text.",
+            )
+        )
+        # Only add finding if not already flagged for uncertain total (still strictly stricter or equal).
+        if not any(f.code == "uncertain_required_field" and "'total'" in f.message for f in summary.findings):
+            summary.findings.append(
+                Finding(
+                    code="uncertain_required_field",
+                    severity="low",
+                    category="extraction",
+                    message=f"Conflicting total amounts detected in document text: {found_str}.",
+                    evidence=found_str,
+                )
+            )
+    elif len(total_candidates) == 1:
+        summary.checks.append(
+            CheckResult(
+                name="conflicting_totals",
+                status="PASSED",
+                expected="Single unambiguous total",
+                found=str(total_candidates[0]),
+                detail="Single total / amount-due value found in visible text.",
+            )
+        )
+    else:
+        summary.checks.append(
+            CheckResult(
+                name="conflicting_totals",
+                status="NOT_RUN",
+                detail="No labeled Total / Amount Due line matched in visible text.",
             )
         )
 

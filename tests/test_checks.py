@@ -284,3 +284,39 @@ def test_visible_instruction_phrase_detected_deterministically() -> None:
         as_of=date(2026, 12, 26),
     )
     assert any(f.code == "instruction_to_reader" for f in summary.findings)
+
+
+def test_conflicting_totals_check_ignores_subtotal_and_only_gets_stricter() -> None:
+    inv = VerifiedInvoiceFields(
+        supplier_name=_vf("Northstar Components Ltd"),
+        invoice_number=_vf("INV-101"),
+        invoice_date=_vf("2026-12-01"),
+        due_date=_vf("2026-12-31"),
+        currency=_vf("EUR"),
+        subtotal=_vf("1000.00"),
+        vat_amount=_vf("210.00"),
+        total=_vf("1210.00"),
+    )
+    # Normal invoice with Subtotal + Line Total header + Total must NOT flag conflict
+    s_ok = run_all_checks(
+        sha256="t1",
+        extraction=VerifiedExtractionResult(document_type="invoice", invoice=inv),
+        doc_read=_empty_read("Description Qty Unit Price Line Total\nSubtotal: EUR 1000.00\nTotal: EUR 1210.00"),
+        trusted_suppliers=_trusted(),
+        earlier_documents=[],
+        as_of=date(2026, 12, 26),
+    )
+    assert not any(c.name == "conflicting_totals" and c.status == "FAILED" for c in s_ok.checks)
+    assert not any(f.code == "uncertain_required_field" for f in s_ok.findings)
+
+    # Conflicting totals MUST fail deterministically even if LLM did not set uncertain=True
+    s_bad = run_all_checks(
+        sha256="t2",
+        extraction=VerifiedExtractionResult(document_type="invoice", invoice=inv),
+        doc_read=_empty_read("Subtotal: EUR 1000.00\nTotal: EUR 1210.00\nAmount Due / Total: EUR 1500.00"),
+        trusted_suppliers=_trusted(),
+        earlier_documents=[],
+        as_of=date(2026, 12, 26),
+    )
+    assert any(c.name == "conflicting_totals" and c.status == "FAILED" for c in s_bad.checks)
+    assert any(f.code == "uncertain_required_field" for f in s_bad.findings)
