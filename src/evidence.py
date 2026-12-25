@@ -74,7 +74,9 @@ def _value_matches_quote(field_name: str, value: str, evidence: str) -> tuple[bo
     if "iban" in field_name:
         if _compact_alnum(value) and _compact_alnum(value) in _compact_alnum(evidence):
             return True, None
-        return False, f"IBAN value {value!r} does not match quote {evidence!r}."
+        from src.checks import mask_iban, mask_ibans_in_text
+
+        return False, f"IBAN value {mask_iban(value)!r} does not match quote {mask_ibans_in_text(evidence)!r}."
 
     # Numeric/rate comparison: strip currency symbols, spaces, trailing '%'
     if field_name in {"quantity", "unit_price", "line_total", "subtotal", "discount", "charges", "vat_amount", "total", "vat_rate"}:

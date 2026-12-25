@@ -8,6 +8,7 @@ import pytest
 
 from src.checks import (
     mask_iban,
+    mask_ibans_in_text,
     normalize_invoice_number,
     normalize_supplier_name,
     run_all_checks,
@@ -248,3 +249,25 @@ def test_dates_overdue_is_label_only_and_bad_order_flagged() -> None:
     assert "future_invoice_date" in codes
     assert "bad_date_order" in codes
     assert "overdue" not in codes  # label only!
+
+
+def test_full_iban_masked_in_show_and_findings(seeded_db, sample_fake_extractor, samples_dir, capsys) -> None:
+    import cli
+    from src.pipeline import process_document
+
+    assert "DE97999900001111222233" not in mask_ibans_in_text("IBAN: DE97999900001111222233")
+    assert "DE53 9999 0000 4444 5555 66" not in mask_ibans_in_text("New IBAN: DE53 9999 0000 4444 5555 66")
+    # Short non-IBAN invoice numbers stay untouched
+    assert mask_ibans_in_text("Invoice Number: HF-2026-049") == "Invoice Number: HF-2026-049"
+
+    r1 = process_document(samples_dir / "01_invoice_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    r5 = process_document(samples_dir / "05_bank_change_letter_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    cli.main(["--db", str(seeded_db), "show", str(r1["document_id"])])
+    out1 = capsys.readouterr().out
+    assert "DE97999900001111222233" not in out1
+    assert "DE97" in out1 and "2233" in out1
+
+    cli.main(["--db", str(seeded_db), "show", str(r5["document_id"])])
+    out5 = capsys.readouterr().out
+    assert "DE53999900004444555566" not in out5
+    assert "DE97999900001111222233" not in out5

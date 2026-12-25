@@ -21,6 +21,7 @@ from src.approval import (
     resolve_finding,
     update_trusted_supplier_iban,
 )
+from src.checks import mask_ibans_in_text
 from src.config import PROJECT_ROOT, Settings
 from src.db import get_audit_log, get_document, init_db, list_documents, seed_trusted_suppliers
 from src.executor import ExecutionFailedError, ExecutionRefusedError, retry_execution
@@ -125,31 +126,31 @@ def cmd_show(args: argparse.Namespace) -> int:
     if doc["extracted_iban_masked"]:
         print(f"  IBAN:      {doc['extracted_iban_masked']} (masked)")
     if doc["error_message"]:
-        print(f"  Error:     {doc['error_message']}")
+        print(f"  Error:     {mask_ibans_in_text(doc['error_message'])}")
     if doc["decided_action"]:
         print(f"  Decided:   {doc['decided_action']} by {doc['decided_by']} at {doc['decided_at']}")
     if doc["execution"]:
         print(
             f"  Executed:  [{doc['execution'].get('status', 'SUCCEEDED')}] "
-            f"{doc['execution']['result']} at {doc['execution']['executed_at']}"
+            f"{mask_ibans_in_text(doc['execution']['result'])} at {doc['execution']['executed_at']}"
         )
 
     if doc["findings"]:
         print("\nFindings:")
         for f in doc["findings"]:
             state = "RESOLVED" if f["resolved"] else "OPEN"
-            print(f"  [#{f['id']} {state}] ({f['severity']}) {f['code']}: {f['message']}")
+            print(f"  [#{f['id']} {state}] ({f['severity']}) {f['code']}: {mask_ibans_in_text(f['message'])}")
             if f["evidence"]:
-                print(f"      Evidence: {f['evidence']!r}")
+                print(f"      Evidence: {mask_ibans_in_text(f['evidence'])!r}")
             if f["resolved"]:
-                print(f"      Resolved by {f['resolved_by']} at {f['resolved_at']}: {f['resolution_note']}")
+                print(f"      Resolved by {f['resolved_by']} at {f['resolved_at']}: {mask_ibans_in_text(f['resolution_note'])}")
 
     if doc["checks_json"]:
         checks_data = json.loads(doc["checks_json"])
         print("\nChecks:")
         for c in checks_data.get("checks", []):
-            diff_str = f" (expected={c['expected']}, found={c['found']}, diff={c['difference']})" if c.get("expected") else ""
-            print(f"  [{c['status']}] {c['name']}{diff_str} - {c['detail']}")
+            diff_str = f" (expected={mask_ibans_in_text(str(c['expected']))}, found={mask_ibans_in_text(str(c['found']))}, diff={c['difference']})" if c.get("expected") else ""
+            print(f"  [{c['status']}] {c['name']}{diff_str} - {mask_ibans_in_text(c['detail'])}")
 
     if doc["verified_extraction_json"]:
         ext = json.loads(doc["verified_extraction_json"])
@@ -160,21 +161,22 @@ def cmd_show(args: argparse.Namespace) -> int:
                 if key == "line_items":
                     continue
                 if val and val.get("value") is not None:
+                    safe_val = mask_ibans_in_text(val["value"])
                     print(
-                        f"  {key}: {val['value']!r} | verified={val['verified']} "
+                        f"  {key}: {safe_val!r} | verified={val['verified']} "
                         f"| uncertain={val['uncertain']} | page={val['page']} | loc={val['location']}"
                     )
                     if val.get("evidence"):
-                        print(f"      quote: {val['evidence']!r}")
+                        print(f"      quote: {mask_ibans_in_text(val['evidence'])!r}")
                     if val.get("verification_note"):
-                        print(f"      note: {val['verification_note']}")
+                        print(f"      note: {mask_ibans_in_text(val['verification_note'])}")
 
     if doc["corrections"]:
         print("\nHuman Corrections (stored beside original):")
         for c in doc["corrections"]:
             print(
-                f"  {c['field_path']}: {c['original_value']!r} -> {c['corrected_value']!r} "
-                f"by {c['corrected_by']} at {c['corrected_at']} (reason: {c['reason']})"
+                f"  {c['field_path']}: {mask_ibans_in_text(c['original_value'])!r} -> {mask_ibans_in_text(c['corrected_value'])!r} "
+                f"by {c['corrected_by']} at {c['corrected_at']} (reason: {mask_ibans_in_text(c['reason'])})"
             )
     return 0
 
@@ -190,13 +192,13 @@ def cmd_approve(args: argparse.Namespace) -> int:
             hold_dir=settings.hold_dir,
         )
     except (ApprovalError, ExecutionRefusedError, ExecutionFailedError) as exc:
-        print(f"REFUSED: {exc}", file=sys.stderr)
+        print(f"REFUSED: {mask_ibans_in_text(str(exc))}", file=sys.stderr)
         return 1
     print(
         f"Approved document #{res['document_id']}: {res['action']} "
         f"({res['old_status']} -> {res['new_status']}) by {res['approver']}"
     )
-    print(f"Execution: {res['execution']['result']}")
+    print(f"Execution: {mask_ibans_in_text(res['execution']['result'])}")
     return 0
 
 
@@ -213,13 +215,13 @@ def cmd_override(args: argparse.Namespace) -> int:
             hold_dir=settings.hold_dir,
         )
     except (ApprovalError, ExecutionRefusedError, ExecutionFailedError) as exc:
-        print(f"REFUSED: {exc}", file=sys.stderr)
+        print(f"REFUSED: {mask_ibans_in_text(str(exc))}", file=sys.stderr)
         return 1
     print(
         f"Overrode document #{res['document_id']}: {res['action']} "
         f"({res['old_status']} -> {res['new_status']}) by {res['approver']}"
     )
-    print(f"Execution: {res['execution']['result']}")
+    print(f"Execution: {mask_ibans_in_text(res['execution']['result'])}")
     return 0
 
 
@@ -233,9 +235,9 @@ def cmd_retry_exec(args: argparse.Namespace) -> int:
             hold_dir=settings.hold_dir,
         )
     except (ExecutionRefusedError, ExecutionFailedError) as exc:
-        print(f"REFUSED: {exc}", file=sys.stderr)
+        print(f"REFUSED: {mask_ibans_in_text(str(exc))}", file=sys.stderr)
         return 1
-    print(f"Retried execution for document #{res['document_id']}: {res['result']}")
+    print(f"Retried execution for document #{res['document_id']}: {mask_ibans_in_text(res['result'])}")
     return 0
 
 
@@ -250,7 +252,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
             note=args.note,
         )
     except ApprovalError as exc:
-        print(f"REFUSED: {exc}", file=sys.stderr)
+        print(f"REFUSED: {mask_ibans_in_text(str(exc))}", file=sys.stderr)
         return 1
     print(
         f"Resolved finding #{res['finding_id']} on document #{res['document_id']}. "
@@ -272,11 +274,11 @@ def cmd_correct(args: argparse.Namespace) -> int:
             as_of=_parse_as_of(args.as_of) if args.as_of else None,
         )
     except ApprovalError as exc:
-        print(f"REFUSED: {exc}", file=sys.stderr)
+        print(f"REFUSED: {mask_ibans_in_text(str(exc))}", file=sys.stderr)
         return 1
     print(
         f"Corrected {res['field_path']} on document #{res['document_id']}: "
-        f"{res['original_value']!r} -> {res['corrected_value']!r} | "
+        f"{mask_ibans_in_text(res['original_value'])!r} -> {mask_ibans_in_text(res['corrected_value'])!r} | "
         f"New status: {res['new_status']} | Proposed: {res['new_proposed_action']}"
     )
     return 0
@@ -295,9 +297,9 @@ def cmd_update_iban(args: argparse.Namespace) -> int:
             confirmed_known_contact=args.confirmed_known_contact,
         )
     except ApprovalError as exc:
-        print(f"REFUSED: {exc}", file=sys.stderr)
+        print(f"REFUSED: {mask_ibans_in_text(str(exc))}", file=sys.stderr)
         return 1
-    print(f"Updated trusted IBAN for {res['supplier']} by {res['updated_by']} (note: {res['note']})")
+    print(f"Updated trusted IBAN for {res['supplier']} by {res['updated_by']} (note: {mask_ibans_in_text(res['note'])})")
     return 0
 
 
@@ -310,11 +312,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
         return 0
     for e in entries:
         print(
-            f"[{e['timestamp']}] #{e['id']} doc={e['document_id']} event={e['event_type']} "
-            f"proposal={e['proposal']} confidence={e['confidence']} "
-            f"status={e['old_status']}->{e['new_status']} "
-            f"user={e['approver_name']} decision={e['decision']} "
-            f"reason={e['override_reason'] or e['reason']} exec={e['execution_result']}"
+            mask_ibans_in_text(
+                f"[{e['timestamp']}] #{e['id']} doc={e['document_id']} event={e['event_type']} "
+                f"proposal={e['proposal']} confidence={e['confidence']} "
+                f"status={e['old_status']}->{e['new_status']} "
+                f"user={e['approver_name']} decision={e['decision']} "
+                f"reason={e['override_reason'] or e['reason']} exec={e['execution_result']}"
+            )
         )
     return 0
 

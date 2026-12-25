@@ -215,6 +215,25 @@ def mask_iban(iban: str | None) -> str:
     return f"{norm[:4]} {'*' * (len(norm) - 8)} {norm[-4:]}"
 
 
+_IBAN_TEXT_RE = re.compile(r"\b([A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?)\b")
+
+
+def mask_ibans_in_text(text: str | None) -> str:
+    """Mask any IBAN-shaped substring inside human-facing text, quotes, or errors."""
+    if not text:
+        return text or ""
+
+    def _repl(match: re.Match[str]) -> str:
+        candidate = match.group(1)
+        compact = re.sub(r"\s+", "", candidate)
+        # Only mask realistic IBAN lengths (15..34 chars) containing at least 8 digits.
+        if 15 <= len(compact) <= 34 and sum(ch.isdigit() for ch in compact) >= 8:
+            return mask_iban(compact)
+        return candidate
+
+    return _IBAN_TEXT_RE.sub(_repl, text)
+
+
 def validate_iban_stdnum(iban: str) -> tuple[bool, str]:
     """Validate IBAN check digits using python-stdnum (per project stack spec)."""
     try:
@@ -667,7 +686,7 @@ def _check_iban_and_supplier(
                     f"Bank-change letter announced new IBAN {masked_new or '(missing)'}. "
                     "Verify via previously known contact; documents never auto-update trusted records."
                 ),
-                evidence=letter.new_iban.evidence,
+                evidence=mask_ibans_in_text(letter.new_iban.evidence),
             )
         )
         if new_iban:
@@ -678,7 +697,7 @@ def _check_iban_and_supplier(
                     status="PASSED" if ok else "FAILED",
                     expected="Valid ISO 13616 IBAN",
                     found=masked_new,
-                    detail=msg,
+                    detail=mask_ibans_in_text(msg),
                 )
             )
             if not ok:
@@ -688,7 +707,7 @@ def _check_iban_and_supplier(
                         severity="high",
                         category="iban",
                         message=f"Announced new IBAN {masked_new} failed check-digit validation.",
-                        evidence=letter.new_iban.evidence,
+                        evidence=mask_ibans_in_text(letter.new_iban.evidence),
                     )
                 )
         else:
@@ -799,7 +818,7 @@ def _check_iban_and_supplier(
                 severity="high",
                 category="iban",
                 message=f"Invoice IBAN {ext_masked} failed check-digit validation.",
-                evidence=inv.iban.evidence,
+                evidence=mask_ibans_in_text(inv.iban.evidence),
             )
         )
         return
@@ -823,7 +842,7 @@ def _check_iban_and_supplier(
                     f"Invoice IBAN {ext_masked} differs from trusted IBAN "
                     f"{summary.matched_supplier_iban_masked} for {matched['name']}."
                 ),
-                evidence=inv.iban.evidence,
+                evidence=mask_ibans_in_text(inv.iban.evidence),
             )
         )
     else:
