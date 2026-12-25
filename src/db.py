@@ -1,0 +1,355 @@
+"""SQLite storage layer (the ONLY source of truth).
+
+Uses standard-library sqlite3 for simplicity and explicit transaction control.
+The audit_log table is protected by SQLite BEFORE UPDATE / BEFORE DELETE triggers
+so entries are strictly append-only.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from src.checks import normalize_iban, normalize_supplier_name
+
+SCHEMA_SQL = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS trusted_suppliers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    normalized_name TEXT NOT NULL UNIQUE,
+    email TEXT NOT NULL,
+    phone TEXT,
+    trusted_iban TEXT,
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    update_note TEXT
+);
+
+CREATE TABLE IF NOT EXISTS documents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    filename TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    sha256 TEXT,
+    size_bytes INTEGER,
+    page_count INTEGER,
+    as_of_date TEXT NOT NULL,
+    document_type TEXT,
+    status TEXT NOT NULL,
+    proposed_action TEXT,
+    proposal_reason TEXT,
+    confidence TEXT,
+    overdue INTEGER NOT NULL DEFAULT 0,
+    overdue_days INTEGER NOT NULL DEFAULT 0,
+    supplier_name TEXT,
+    normalized_supplier TEXT,
+    invoice_number TEXT,
+    normalized_invoice_number TEXT,
+    invoice_date_iso TEXT,
+    due_date_iso TEXT,
+    currency TEXT,
+    total TEXT,
+    extracted_iban_masked TEXT,
+    visible_text TEXT,
+    hidden_spans_json TEXT,
+    verified_extraction_json TEXT,
+    checks_json TEXT,
+    matched_supplier_id INTEGER REFERENCES trusted_suppliers(id),
+    error_message TEXT,
+    model TEXT,
+    prompt_version TEXT,
+    extraction_mode TEXT,
+    decided_action TEXT,
+    decided_by TEXT,
+    decided_at TEXT,
+    executed_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS findings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    document_id INTEGER NOT NULL REFERENCES documents(id),
+    code TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    category TEXT NOT NULL,
+    message TEXT NOT NULL,
+    evidence TEXT,
+    related_document_id INTEGER REFERENCES documents(id),
+    resolved INTEGER NOT NULL DEFAULT 0,
+    resolved_by TEXT,
+    resolved_at TEXT,
+    resolution_note TEXT
+);
+
+CREATE TABLE IF NOT EXISTS corrections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    document_id INTEGER NOT NULL REFERENCES documents(id),
+    field_path TEXT NOT NULL,
+    original_value TEXT,
+    corrected_value TEXT,
+    corrected_by TEXT NOT NULL,
+    corrected_at TEXT NOT NULL,
+    reason TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    document_id INTEGER NOT NULL UNIQUE REFERENCES documents(id),
+    approver_name TEXT NOT NULL,
+    decision_type TEXT NOT NULL,
+    action TEXT NOT NULL,
+    override_reason TEXT,
+    old_status TEXT NOT NULL,
+    new_status TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS executions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    document_id INTEGER NOT NULL UNIQUE REFERENCES documents(id),
+    approval_id INTEGER NOT NULL REFERENCES approvals(id),
+    action TEXT NOT NULL,
+    result TEXT NOT NULL,
+    output_path TEXT,
+    executed_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    document_id INTEGER REFERENCES documents(id),
+    event_type TEXT NOT NULL,
+    proposal TEXT,
+    reason TEXT,
+    confidence TEXT,
+    approver_name TEXT,
+    decision TEXT,
+    override_reason TEXT,
+    timestamp TEXT NOT NULL,
+    old_status TEXT,
+    new_status TEXT,
+    execution_result TEXT,
+    details_json TEXT
+);
+
+CREATE TRIGGER IF NOT EXISTS audit_log_no_update
+BEFORE UPDATE ON audit_log
+BEGIN
+    SELECT RAISE(ABORT, 'audit_log is append-only and cannot be updated');
+END;
+
+CREATE TRIGGER IF NOT EXISTS audit_log_no_delete
+BEFORE DELETE ON audit_log
+BEGIN
+    SELECT RAISE(ABORT, 'audit_log is append-only and cannot be deleted');
+END;
+"""
+
+
+def utc_now_iso() -> str:
+    """ISO-8601 UTC timestamp with explicit timezone offset."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def connect(db_path: Path) -> sqlite3.Connection:
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return conn
+
+
+def init_db(db_path: Path) -> None:
+    conn = connect(db_path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+    finally:
+        conn.close()
+
+
+def seed_trusted_suppliers(
+    db_path: Path,
+    suppliers: list[dict[str, Any]],
+    *,
+    seeded_by: str = "system_seed",
+) -> None:
+    """Idempotently seed trusted suppliers without overwriting existing IBANs."""
+    init_db(db_path)
+    now = utc_now_iso()
+    conn = connect(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for sup in suppliers:
+            norm = normalize_supplier_name(sup["name"])
+            iban_norm = normalize_iban(sup.get("iban") or sup.get("trusted_iban"))
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO trusted_suppliers
+                    (name, normalized_name, email, phone, trusted_iban, updated_at, updated_by, update_note)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sup["name"],
+                    norm,
+                    sup["email"],
+                    sup.get("phone"),
+                    iban_norm or None,
+                    now,
+                    seeded_by,
+                    "Initial synthetic seed",
+                ),
+            )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def get_trusted_suppliers(db_path: Path) -> list[dict[str, Any]]:
+    conn = connect(db_path)
+    try:
+        rows = conn.execute("SELECT * FROM trusted_suppliers ORDER BY id").fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_earlier_documents_for_dup_check(
+    conn: sqlite3.Connection,
+    *,
+    exclude_document_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Return all earlier non-FAILED documents (including rejected ones) for duplicate checks."""
+    if exclude_document_id is None:
+        rows = conn.execute(
+            """
+            SELECT id, sha256, document_type, status, normalized_supplier,
+                   invoice_number, normalized_invoice_number, invoice_date_iso,
+                   currency, total
+            FROM documents
+            WHERE status != 'FAILED'
+            ORDER BY id
+            """
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT id, sha256, document_type, status, normalized_supplier,
+                   invoice_number, normalized_invoice_number, invoice_date_iso,
+                   currency, total
+            FROM documents
+            WHERE status != 'FAILED' AND id != ?
+            ORDER BY id
+            """,
+            (exclude_document_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def append_audit(
+    conn: sqlite3.Connection,
+    *,
+    document_id: int | None,
+    event_type: str,
+    proposal: str | None = None,
+    reason: str | None = None,
+    confidence: str | None = None,
+    approver_name: str | None = None,
+    decision: str | None = None,
+    override_reason: str | None = None,
+    old_status: str | None = None,
+    new_status: str | None = None,
+    execution_result: str | None = None,
+    details: dict[str, Any] | None = None,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO audit_log (
+            document_id, event_type, proposal, reason, confidence,
+            approver_name, decision, override_reason, timestamp,
+            old_status, new_status, execution_result, details_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            document_id,
+            event_type,
+            proposal,
+            reason,
+            confidence,
+            approver_name,
+            decision,
+            override_reason,
+            utc_now_iso(),
+            old_status,
+            new_status,
+            execution_result,
+            json.dumps(details) if details is not None else None,
+        ),
+    )
+
+
+def get_document(db_path: Path, doc_id: int) -> dict[str, Any] | None:
+    conn = connect(db_path)
+    try:
+        row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        if row is None:
+            return None
+        doc = dict(row)
+        findings = conn.execute(
+            "SELECT * FROM findings WHERE document_id = ? ORDER BY id", (doc_id,)
+        ).fetchall()
+        corrections = conn.execute(
+            "SELECT * FROM corrections WHERE document_id = ? ORDER BY id", (doc_id,)
+        ).fetchall()
+        approval = conn.execute(
+            "SELECT * FROM approvals WHERE document_id = ?", (doc_id,)
+        ).fetchone()
+        execution = conn.execute(
+            "SELECT * FROM executions WHERE document_id = ?", (doc_id,)
+        ).fetchone()
+        doc["findings"] = [dict(f) for f in findings]
+        doc["corrections"] = [dict(c) for c in corrections]
+        doc["approval"] = dict(approval) if approval else None
+        doc["execution"] = dict(execution) if execution else None
+        return doc
+    finally:
+        conn.close()
+
+
+def list_documents(db_path: Path) -> list[dict[str, Any]]:
+    conn = connect(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, filename, document_type, status, proposed_action,
+                   confidence, overdue, overdue_days, supplier_name,
+                   invoice_number, currency, total, decided_action, decided_by,
+                   error_message, created_at
+            FROM documents
+            ORDER BY id
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_audit_log(db_path: Path, document_id: int | None = None) -> list[dict[str, Any]]:
+    conn = connect(db_path)
+    try:
+        if document_id is not None:
+            rows = conn.execute(
+                "SELECT * FROM audit_log WHERE document_id = ? ORDER BY id",
+                (document_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM audit_log ORDER BY id").fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()

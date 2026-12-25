@@ -1,0 +1,16 @@
+# Tier 1 core dependencies (pinned to versions verified locally)
+google-genai==2.10.0
+pydantic==2.13.4
+pymupdf==1.28.0
+python-dotenv==1.2.2
+pytest==9.1.1
+
+# IBAN validation (required by spec; install if not yet present in environment)
+python-stdnum==1.20
+
+# Optional Section 4a: MongoDB data collection (off when MONGODB_URI is empty)
+pymongo==4.20.3
+
+# Used by scripts/generate_samples.py and docs generation (already in env)
+reportlab==5.0.1
+python-docx==1.2.0

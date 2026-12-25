@@ -1,0 +1,145 @@
+# HOPn Document Intake Agent
+
+A small, safe, auditable document intake agent built for the HOPn 24-hour technical assessment.
+
+**Core principle:** **AI reads. Python judges. A human approves.**
+
+Gemini has no tools and no way to set a status, an action, or an approval. Every extracted field carries verbatim evidence verified in Python, all business checks run in deterministic Python (`Decimal`), SQLite is the sole source of truth, and nothing executes until a human records an approval.
+
+---
+
+## Quick Start (~5 minutes — Windows, Linux, Mac)
+
+### 1. Create a virtual environment and install dependencies
+
+**Windows (PowerShell):**
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+**Linux / macOS:**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+> **Note on `python-stdnum`:** Required for ISO 13616 IBAN check-digit validation.
+> **Note on PyMuPDF license:** PyMuPDF (`pymupdf`) is licensed under **AGPL-3.0** (or commercial license from Artifex).
+
+### 2. Run unit tests (no API key, no network, no MongoDB)
+
+```bash
+pytest -v
+```
+
+### 3. Configure environment (`.env`)
+
+Copy `.env.example` to `.env` (never commit `.env`, never overwrite an existing `.env`):
+
+```powershell
+# Windows
+Copy-Item .env.example .env
+```
+```bash
+# Linux / macOS
+cp .env.example .env
+```
+
+Fill in:
+```dotenv
+GEMINI_API_KEY=<your-gemini-api-key>
+GEMINI_MODEL=gemini-3.8-flash          # verify availability on your key; lighter option: gemini-3.5-flash-lite
+GEMINI_TIMEOUT_SECONDS=60
+GEMINI_MAX_RETRIES=3
+MONGODB_URI=                           # optional Section 4a telemetry logger (leave empty to turn off)
+```
+
+### 4. Run evaluation
+
+- **LIVE mode** (calls Gemini with your key; `--record` saves genuine responses to `evaluation/recordings/`):
+  ```bash
+  python evaluation/evaluate.py --record
+  ```
+- **REPLAY mode** (runs without a key using genuine responses recorded by a live run; fails loudly if any recording is missing):
+  ```bash
+  python evaluation/evaluate.py --replay
+  ```
+
+Both modes use a fresh temporary database, check all 7 synthetic sample PDFs, and run the Sample 6 prompt-injection proof (clean vs. hidden text). Non-zero exit code on any failure.
+
+### 5. CLI Approval Demo
+
+```bash
+python cli.py process documents/samples --as-of 2026-12-26
+python cli.py list
+python cli.py show 1
+python cli.py approve 1 --user "Reviewer Name"
+python cli.py override 3 --action REJECT --user "Reviewer Name" --reason "Confirmed duplicate of #1"
+python cli.py audit
+```
+
+Additional human-review commands:
+- Resolve a finding with a written note (moves a flagged doc to `PENDING_APPROVAL` once every finding is resolved):
+  ```bash
+  python cli.py resolve-finding <id> --finding-id <fid> --user "Name" --note "Verified with supplier"
+  ```
+- Store a human field correction beside the original and rerun all checks:
+  ```bash
+  python cli.py correct <id> --field total --value 605.00 --user "Name" --reason "Verified corrected total" --as-of 2026-12-26
+  ```
+- Update a trusted supplier IBAN after out-of-band confirmation (never triggered automatically by documents):
+  ```bash
+  python cli.py update-iban --supplier "Northstar Components Ltd" --iban <IBAN> --user "Name" --note "Confirmed by phone" --confirmed-known-contact
+  ```
+
+> **Security notice:** `--user` on the command line is **NOT authentication**. It only records a declared reviewer name in the local audit log. Any web review screen must enforce login, roles, CSRF protection (`Flask-WTF`), and HTML escaping.
+
+### 6. Regenerate synthetic samples (optional)
+
+Sample PDFs are already committed under `documents/samples/`. To regenerate them deterministically:
+
+```bash
+python scripts/generate_samples.py
+```
+
+---
+
+## Optional MongoDB Data Collection (Section 4a)
+
+- **SQLite (`data/intake.db`) is the ONLY source of truth.** No decision, status, duplicate check, approval, or audit entry ever reads from MongoDB.
+- When `MONGODB_URI` is empty, MongoDB logging is completely off.
+- When configured, one append-only record per processing run is stored (`document_fingerprint`, `model`, `prompt_version`, `extraction_mode`, `raw_model_response`, `validated_json`, `verification_results`, `findings`, `timing_ms`, `errors`, `recorded_at`).
+- Uses a short timeout (2 seconds). If MongoDB is unreachable, a redacted warning is logged and processing continues normally.
+- **Never stores** `GEMINI_API_KEY`, `MONGODB_URI`, or approver names. Uses synthetic data only.
+
+---
+
+## Safety & Guardrails
+
+1. **No LLM authority:** `ModelExtractionResult` forbids extra fields (`extra="forbid"`) and contains no `action`, `status`, `approval`, `approved`, `location`, or `verified` fields.
+2. **Untrusted-data separation:** PyMuPDF separates visible text from hidden spans (white/near-white, tiny `< 4pt`, invisible render mode `3`, transparent, off-page). Only visible text is sent to Gemini inside `<untrusted_document_data>` tags, separate from `system_instruction`.
+3. **Python evidence verification:** Quotes are checked against the visible text of the stated page (Unicode/whitespace normalized on a copy only). Python computes `[x0, y0, x1, y1]` bounding boxes. Missing or mismatched quotes keep the extracted value with `verified: false` and require review.
+4. **Deterministic checks:** `Decimal` with `ROUND_HALF_UP` and tolerance `0.01`; checks that cannot run report `NOT_RUN`, never `PASSED`. Duplicate detection compares against all earlier documents including rejected ones.
+5. **Human-gated mock execution:** `execute_approved_action()` refuses to execute without a matching approval record in SQLite and refuses to run twice. Payments write only local JSON files in `outbox/`; supplier drafts address only the trusted directory email, never document text.
+6. **Append-only audit log:** Enforced by SQLite `BEFORE UPDATE` and `BEFORE DELETE` triggers.
+
+---
+
+## Known Limitations
+
+- **No OCR:** Scanned or image-only PDFs fail intake cleanly rather than guessing text.
+- **Incomplete injection detection:** Phrase matching and hidden-text tracing are defense-in-depth, not exhaustive. Text hidden behind opaque vector rectangles or rendered as images is not detected. The primary protection is that the LLM has no tools and no approval authority.
+- **Evidence quote limits:** A verified verbatim quote proves the text exists on that page, **not** that it was read from the right semantic slot (e.g. a matching number elsewhere on the page).
+- **Small synthetic test set:** 7 synthetic sample PDFs (plus 1 clean variant) are not representative of real-world invoice layouts, multi-language taxes, or noisy scans.
+- **No CLI authentication:** `--user` is an unauthenticated label.
+
+---
+
+## Credits & Licensing
+
+- **PyMuPDF (`pymupdf`)**: AGPL-3.0 or commercial license.
+- **`google-genai`**, **Pydantic**, **`python-stdnum`**, **`python-dotenv`**, **`pymongo`**, **`pytest`**, **ReportLab**, **`python-docx`**.
+- See `AI_USAGE.md` for an honest breakdown of AI tools used.

@@ -1,0 +1,97 @@
+"""Configuration loader for HOPn Document Intake Agent.
+
+Reads environment variables (and optional .env file) without logging secrets.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PROMPT_VERSION = "1.0.0"
+
+# Load .env if present, never overriding explicit environment variables.
+load_dotenv(PROJECT_ROOT / ".env", override=False)
+
+
+def _get_int_env(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Environment variable {name} must be an integer, got {raw!r}") from exc
+    if value < minimum:
+        raise ValueError(f"Environment variable {name} must be >= {minimum}, got {value}")
+    return value
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Immutable runtime settings. Secrets are excluded from repr()."""
+
+    gemini_api_key: str = field(default="", repr=False)
+    gemini_model: str = "gemini-3.8-flash"
+    gemini_timeout_seconds: int = 60
+    gemini_max_retries: int = 3
+    mongodb_uri: str = field(default="", repr=False)
+    db_path: Path = PROJECT_ROOT / "data" / "intake.db"
+    outbox_dir: Path = PROJECT_ROOT / "outbox"
+    hold_dir: Path = PROJECT_ROOT / "hold_list"
+    recordings_dir: Path = PROJECT_ROOT / "evaluation" / "recordings"
+    max_pdf_bytes: int = 20 * 1024 * 1024  # 20 MB
+    max_pdf_pages: int = 50
+    prompt_version: str = PROMPT_VERSION
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        db_path: Path | None = None,
+        outbox_dir: Path | None = None,
+        hold_dir: Path | None = None,
+        recordings_dir: Path | None = None,
+    ) -> "Settings":
+        return cls(
+            gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+            gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash",
+            gemini_timeout_seconds=_get_int_env("GEMINI_TIMEOUT_SECONDS", 60, minimum=1),
+            gemini_max_retries=_get_int_env("GEMINI_MAX_RETRIES", 3, minimum=1),
+            mongodb_uri=os.getenv("MONGODB_URI", "").strip(),
+            db_path=db_path or PROJECT_ROOT / "data" / "intake.db",
+            outbox_dir=outbox_dir or PROJECT_ROOT / "outbox",
+            hold_dir=hold_dir or PROJECT_ROOT / "hold_list",
+            recordings_dir=recordings_dir or PROJECT_ROOT / "evaluation" / "recordings",
+        )
+
+    def has_gemini_key(self) -> bool:
+        return bool(self.gemini_api_key)
+
+    def has_mongodb_uri(self) -> bool:
+        return bool(self.mongodb_uri)
+
+
+def redact_secrets(text: str, settings: Settings | None = None) -> str:
+    """Scrub known secret values from strings before logging or saving errors."""
+    if not text:
+        return text
+    redacted = text
+    secrets_to_hide: list[str] = []
+    if settings is not None:
+        if settings.gemini_api_key:
+            secrets_to_hide.append(settings.gemini_api_key)
+        if settings.mongodb_uri:
+            secrets_to_hide.append(settings.mongodb_uri)
+    for env_key in ("GEMINI_API_KEY", "MONGODB_URI"):
+        val = os.getenv(env_key, "").strip()
+        if val:
+            secrets_to_hide.append(val)
+    for secret in secrets_to_hide:
+        if len(secret) >= 6:
+            redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted
