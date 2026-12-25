@@ -148,7 +148,9 @@ class GeminiExtractor:
         self._client = genai.Client(
             api_key=self.settings.gemini_api_key,
             http_options=types.HttpOptions(
-                timeout=self.settings.gemini_timeout_seconds * 1000
+                timeout=self.settings.gemini_timeout_seconds * 1000,
+                # Disable SDK hidden retries so GEMINI_MAX_RETRIES is the exact retry cap.
+                retry_options=types.HttpRetryOptions(attempts=1),
             ),
         )
         return self._client

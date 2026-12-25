@@ -40,3 +40,9 @@ Architectural assumptions and design decisions made during implementation.
 
 13. **Docker added at explicit user request (`Dockerfile`, `.dockerignore`)**:
     The original assessment prompt listed Docker under "Do not build", but the user explicitly requested adding Docker on 2026-12-25. The container uses `python:3.12-slim`, runs as non-root `appuser`, excludes `.env` and local DB/outbox files via `.dockerignore`, and defaults to `python cli.py --help` so no unintended live API call happens on startup.
+
+14. **Single retry layer + live model selection (`src/extractor.py`)**:
+    Set `retry_options=types.HttpRetryOptions(attempts=1)` on the `google-genai` client so `GEMINI_MAX_RETRIES` is the single retry cap (no hidden SDK double-retries). During live testing on 2026-12-25, `gemini-3.8-flash` returned `503 UNAVAILABLE` (high demand), `gemini-2.5-flash` returned `404 NOT_FOUND`, and `gemini-3.5-flash-lite` succeeded cleanly (1.39s plain / 3.64s structured schema / 46s full 9-call live evaluation). Genuine recordings were captured with `gemini-3.5-flash-lite`.
+
+15. **Strict ISO 13616 check-digit range (`src/checks.py`)**:
+    `python-stdnum` 2.2 accepted `DE00999900001111222233` because `97 ≡ 0 (mod 97)`. Added an explicit `02 <= int(norm[2:4]) <= 98` check after `stdnum.iban.validate()` per ISO 13616 without weakening the test expectation.
