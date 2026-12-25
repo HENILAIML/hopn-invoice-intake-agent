@@ -13,21 +13,24 @@ Working memory for the HOPn Document Intake Agent assessment.
 - [x] Built complete `src/` pipeline (`config`, `schemas`, `intake`, `pdf_reader`, `extractor`, `evidence`, `checks`, `proposer`, `db`, `approval`, `executor`, `mongo_logger`, `pipeline`).
 - [x] Built `cli.py` and `evaluation/evaluate.py` (LIVE + `--record` + `--replay` + injection proof).
 - [x] Verified `python evaluation/evaluate.py --replay` fails honestly when recordings are missing (`REPLAY_EXIT=1`).
-- [x] Ran `pytest -v`: **31 passed, 6 skipped in 3.37s** (6 skipped strictly because `python-stdnum` is not yet installed).
+- [x] Installed `python-stdnum==2.2` and pinned exact version in `requirements.txt`.
+- [x] Added strict ISO 13616 check-digit range (`02..98`) check in `src/checks.py` after discovering `python-stdnum` 2.2 accepted `DE00...` (since `97 ≡ 0 mod 97`).
+- [x] Ran `pytest -v`: **37 passed in 6.72s** (0 failed, 0 skipped).
+- [x] Moved user's credentials safely from `.env.example` to gitignored `.env` and reset `.env.example` to blank template.
 - [x] Wrote `README.md`, `WALKTHROUGH.md`, `DECISIONS.md`, `AI_USAGE.md`, `docs/DESIGN_NOTE_DRAFT.md`, `docs/VIDEO_SCRIPT.md`.
 - [x] Added `Dockerfile` and `.dockerignore` at explicit user request (overriding Section 2's "Do not build: Docker"; `docker build` **not run** because `docker` CLI is not installed on this machine).
 
 ## Next (User Input Needed)
-- [ ] Install `python-stdnum` (`pip install python-stdnum`) and confirm exact pinned version in `requirements.txt`.
-- [ ] Create `.env` from `.env.example` and fill `GEMINI_API_KEY`, verify available `GEMINI_MODEL` (default in spec: `gemini-3.8-flash`), and optionally fill `MONGODB_URI`.
-- [ ] Re-run `pytest -v` (expect 37/37 passed, 0 skipped).
+- [x] Install `python-stdnum` (`pip install python-stdnum`) and confirm exact pinned version in `requirements.txt`.
+- [x] Create `.env` from `.env.example` and fill `GEMINI_API_KEY` and `MONGODB_URI`.
+- [x] Re-run `pytest -v` (37/37 passed, 0 skipped).
+- [ ] Verify available `GEMINI_MODEL` on user's key and ping MongoDB.
 - [ ] Run `python evaluation/evaluate.py --record` (LIVE mode) and then `python evaluation/evaluate.py --replay` (REPLAY mode).
 - [ ] Check CLI approval demo end-to-end and finalize design note as 1–2 page PDF or DOCX from real outputs.
 - [ ] Optionally install `Flask-WTF` and build the Tier 2 Flask review UI (with login, roles, CSRF protection, escaping) after Tier 1 E2E passes.
 - [ ] Create private GitHub repo, push, and verify fresh clone works from README only.
 
 ## Broken / Blockers
-- `python-stdnum` is NOT yet installed in the local Python environment (no network in sandbox).
 - `Flask-WTF` is NOT yet installed (needed only if Tier 2 Flask UI is requested next).
-- `.env` / `GEMINI_API_KEY` / optional `MONGODB_URI` not yet supplied by user.
 - `evaluation/recordings/` has no recordings yet (must come from a genuine LIVE Gemini run).
+- `docker build` not run (Docker CLI not installed on this machine).

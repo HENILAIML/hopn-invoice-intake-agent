@@ -229,6 +229,9 @@ def validate_iban_stdnum(iban: str) -> tuple[bool, str]:
         return False, "IBAN is empty."
     try:
         stdnum_iban.validate(norm)
+        # Per ISO 13616, check digits must be in 02..98 (00 and 01 are invalid even if mod 97 == 1).
+        if not (len(norm) >= 4 and norm[2:4].isdigit() and 2 <= int(norm[2:4]) <= 98):
+            return False, f"Invalid IBAN check digits {norm[2:4]!r} (ISO 13616 requires 02-98)."
         return True, "Valid IBAN check digits."
     except Exception as exc:
         return False, f"Invalid IBAN: {exc}"

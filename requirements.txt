@@ -5,8 +5,8 @@ pymupdf==1.28.0
 python-dotenv==1.2.2
 pytest==9.1.1
 
-# IBAN validation (required by spec; install if not yet present in environment)
-python-stdnum==1.20
+# IBAN validation (required by spec; verified version installed locally)
+python-stdnum==2.2
 
 # Optional Section 4a: MongoDB data collection (off when MONGODB_URI is empty)
 pymongo==4.20.3
