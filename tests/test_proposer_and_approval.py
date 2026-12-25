@@ -78,7 +78,7 @@ def test_approval_rules_double_approval_and_override(
     r1 = process_document(samples_dir / "01_invoice_supplier_a.pdf", db_path=seeded_db, extractor=fake, as_of=as_of)
     assert r1["status"] == "PENDING_APPROVAL"
     res = approve_document(seeded_db, r1["document_id"], user="Alice", outbox_dir=outbox, hold_dir=hold)
-    assert res["new_status"] == "APPROVED_FOR_PAYMENT"
+    assert res["new_status"] == "APPROVED"
     assert (outbox / f"payment_doc_{r1['document_id']}.json").exists()
 
     # Double approval must fail
