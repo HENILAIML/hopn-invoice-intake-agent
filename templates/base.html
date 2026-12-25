@@ -13,13 +13,13 @@
       <span class="brand-mark" aria-hidden="true">H</span>
       <span>
         <span class="brand">HOPn Intake</span>
-        <span class="brand-sub">AI reads &middot; Python judges &middot; Human approves</span>
+        <span class="brand-sub">AI reads &middot; Python checks &middot; You approve</span>
       </span>
     </a>
     {% if session.get('user') %}
     <nav class="nav" aria-label="Main navigation">
       <a class="nav-link {% if request.endpoint == 'index' %}is-active{% endif %}" href="{{ url_for('index') }}">Documents</a>
-      <a class="nav-link {% if request.endpoint == 'audit' %}is-active{% endif %}" href="{{ url_for('audit') }}">Audit</a>
+      <a class="nav-link {% if request.endpoint == 'audit' %}is-active{% endif %}" href="{{ url_for('audit') }}">Activity Log</a>
       <span class="nav-sep" aria-hidden="true"></span>
       <span class="nav-user"><strong>{{ session['user'] }}</strong> &middot; {{ session['role'] }}</span>
       <form method="post" action="{{ url_for('logout') }}">

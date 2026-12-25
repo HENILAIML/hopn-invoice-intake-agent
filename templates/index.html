@@ -3,8 +3,8 @@
 {% block content %}
 <div class="page-title-row">
   <div>
-    <h1 class="page-title">Review Queue</h1>
-    <p class="page-subtitle">Evidence-checked invoices and supplier letters awaiting human decision</p>
+    <h1 class="page-title">Documents</h1>
+    <p class="page-subtitle">Simple review list — nothing is paid until you approve it</p>
   </div>
   {% if session.get('role') == 'approver' %}
   <button
@@ -24,36 +24,36 @@
   {% endif %}
 </div>
 
-<!-- One compact clickable status bar: Pending, Flagged, Overdue, Needs Info, Approved, Rejected -->
-<nav class="summary-bar" aria-label="Quick status filters">
+<!-- One clean status bar arranged in simple order: All, Pending, Overdue, Needs Info, Flagged, Approved (Paid), Rejected -->
+<nav class="summary-bar" aria-label="Quick filters">
   <a class="pill-tab {% if not status_filter and overdue_filter != '1' %}is-active{% endif %}" href="{{ url_for('index') }}">
     All <span class="pill-count">{{ counts.total }}</span>
   </a>
   <span class="summary-sep" aria-hidden="true"></span>
   <a class="pill-tab {% if status_filter == 'PENDING_APPROVAL' %}is-active{% endif %}" href="{{ url_for('index', status='PENDING_APPROVAL') }}">
-    Pending <span class="pill-count tone-ok">{{ counts.PENDING_APPROVAL }}</span>
-  </a>
-  <a class="pill-tab {% if status_filter == 'FLAGGED' %}is-active{% endif %}" href="{{ url_for('index', status='FLAGGED') }}">
-    Flagged <span class="pill-count tone-bad">{{ counts.FLAGGED }}</span>
+    Pending <span class="pill-count">{{ counts.PENDING_APPROVAL }}</span>
   </a>
   <a class="pill-tab {% if overdue_filter == '1' %}is-active{% endif %}" href="{{ url_for('index', overdue='1') }}">
-    Overdue <span class="pill-count tone-warn">{{ counts.OVERDUE }}</span>
+    Overdue <span class="pill-count">{{ counts.OVERDUE }}</span>
   </a>
   <a class="pill-tab {% if status_filter == 'NEEDS_CLARIFICATION' %}is-active{% endif %}" href="{{ url_for('index', status='NEEDS_CLARIFICATION') }}">
-    Needs Info <span class="pill-count tone-warn">{{ counts.NEEDS_CLARIFICATION }}</span>
+    Needs Info <span class="pill-count">{{ counts.NEEDS_CLARIFICATION }}</span>
+  </a>
+  <a class="pill-tab {% if status_filter == 'FLAGGED' %}is-active{% endif %}" href="{{ url_for('index', status='FLAGGED') }}">
+    Flagged <span class="pill-count">{{ counts.FLAGGED }}</span>
   </a>
   <span class="summary-sep" aria-hidden="true"></span>
-  <a class="pill-tab {% if status_filter == 'APPROVED' %}is-active{% endif %}" href="{{ url_for('index', status='APPROVED') }}">
-    Approved <span class="pill-count tone-ok">{{ counts.APPROVED }}</span>
+  <a class="pill-tab {% if status_filter == 'APPROVED' %}is-active{% endif %}" href="{{ url_for('index', status='APPROVED') }}" title="Approved for payment (mock file only)">
+    Approved / Paid <span class="pill-count">{{ counts.APPROVED }}</span>
   </a>
   <a class="pill-tab {% if status_filter == 'REJECTED' %}is-active{% endif %}" href="{{ url_for('index', status='REJECTED') }}">
-    Rejected <span class="pill-count tone-bad">{{ counts.REJECTED }}</span>
+    Rejected <span class="pill-count">{{ counts.REJECTED }}</span>
   </a>
 </nav>
 
 <div class="card card-flush">
   <div class="card-header">
-    <h2>Documents <span class="muted">({{ docs|length }} shown)</span></h2>
+    <h2>List <span class="muted">({{ docs|length }})</span></h2>
     <div class="toolbar-actions">
       <button
         class="btn btn-sm {% if has_active_filters %}is-active{% endif %}"
@@ -69,12 +69,12 @@
         {% if has_active_filters %}<span class="filter-dot" aria-label="Filters active"></span>{% endif %}
       </button>
       {% if has_active_filters %}
-      <a class="btn btn-sm" href="{{ url_for('index') }}">Clear</a>
+      <a class="btn btn-sm" href="{{ url_for('index') }}">Reset</a>
       {% endif %}
     </div>
   </div>
 
-  <!-- Collapsible compact filter panel (auto-open when filters active) -->
+  <!-- Compact collapsible filters -->
   <div id="filter-drawer" class="drawer-panel {% if has_active_filters %}is-open{% endif %}">
     <form class="filter-row" method="get" action="{{ url_for('index') }}">
       <div>
@@ -109,21 +109,21 @@
         <input id="issue_date" name="issue_date" type="date" value="{{ issue_date_filter }}">
       </div>
       <button class="btn btn-primary btn-sm" type="submit">Apply</button>
-      <a class="btn btn-sm" href="{{ url_for('index') }}">Reset</a>
+      <a class="btn btn-sm" href="{{ url_for('index') }}">Clear</a>
     </form>
   </div>
 
   {% if session.get('role') == 'approver' %}
-  <!-- Collapsible single-PDF upload drawer -->
+  <!-- Compact upload drawer -->
   <div id="upload-drawer" class="drawer-panel">
-    <form class="filter-row" method="post" action="{{ url_for('upload') }}" enctype="multipart/form-data" data-loading-text="Processing...">
+    <form class="filter-row" method="post" action="{{ url_for('upload') }}" enctype="multipart/form-data" data-loading-text="Checking PDF...">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div>
-        <label for="pdf_file">PDF File (single file, max 20 MB)</label>
+        <label for="pdf_file">Choose one PDF (max 20 MB)</label>
         <input id="pdf_file" name="pdf_file" type="file" accept=".pdf,application/pdf" required>
       </div>
       <div>
-        <label for="as_of">As-of Date (optional)</label>
+        <label for="as_of">Check Date (optional)</label>
         <input id="as_of" name="as_of" type="date">
       </div>
       <button class="btn btn-primary btn-sm" type="submit">Process PDF</button>
@@ -134,36 +134,32 @@
   <div class="table-scroll">
     {% if not docs %}
       <p class="muted" style="padding: 2rem 1.25rem; text-align: center; margin: 0;">
-        No documents match the current filters. <a href="{{ url_for('index') }}">Show all</a>
+        No documents here. <a href="{{ url_for('index') }}">Show all</a>
       </p>
     {% else %}
     <table>
       <thead>
         <tr>
-          <th>#</th>
           <th>Document</th>
-          <th>Type</th>
           <th>Supplier</th>
           <th>Issue Date</th>
-          <th class="text-right">Total</th>
+          <th>Due Date</th>
+          <th class="text-right">Amount</th>
           <th>Status</th>
-          <th>Action</th>
+          <th>Next Step</th>
           <th></th>
         </tr>
       </thead>
       <tbody>
         {% for d in docs %}
         <tr>
-          <td class="mono muted tabular">{{ d.id }}</td>
           <td>
             <span class="doc-title">{{ d.filename|short_filename }}</span>
-            <span class="doc-file">{{ d.filename }}</span>
-          </td>
-          <td>
-            <span class="badge badge-muted">{{ d.document_type|short_type }}</span>
+            <span class="doc-file">{{ d.document_type|short_type }} &middot; {{ d.filename }}</span>
           </td>
           <td>{{ d.supplier_name or '-' }}</td>
           <td class="mono tabular muted">{{ d.invoice_date_iso or '-' }}</td>
+          <td class="mono tabular muted">{{ d.due_date_iso or '-' }}</td>
           <td class="mono tabular text-right">
             {% if d.total %}
               <strong>{{ (d.currency ~ ' ') if d.currency else '' }}{{ d.total }}</strong>
@@ -172,25 +168,23 @@
             {% endif %}
           </td>
           <td>
-            {% if d.status in ('PENDING_APPROVAL', 'APPROVED') %}
-              <span class="badge badge-ok {% if d.status == 'PENDING_APPROVAL' %}badge-pulse{% endif %}">
-                <span class="badge-dot" aria-hidden="true"></span>{{ d.status|short_status }}
+            {% if d.status == 'APPROVED' %}
+              <span class="badge badge-ok">
+                <span class="badge-dot" aria-hidden="true"></span>Approved
+              </span>
+            {% elif d.status == 'PENDING_APPROVAL' %}
+              <span class="badge badge-warn badge-pulse">
+                <span class="badge-dot" aria-hidden="true"></span>Pending
               </span>
             {% elif d.status in ('FLAGGED', 'REJECTED', 'FAILED') %}
               <span class="badge badge-bad {% if d.status == 'FLAGGED' %}badge-pulse{% endif %}">
                 <span class="badge-dot" aria-hidden="true"></span>{{ d.status|short_status }}
               </span>
-            {% elif d.status == 'NEEDS_CLARIFICATION' %}
-              <span class="badge badge-warn">
-                <span class="badge-dot" aria-hidden="true"></span>{{ d.status|short_status }}
-              </span>
             {% else %}
-              <span class="badge badge-info">
-                <span class="badge-dot" aria-hidden="true"></span>{{ d.status|short_status }}
-              </span>
+              <span class="badge badge-info">{{ d.status|short_status }}</span>
             {% endif %}
             {% if d.overdue %}
-              <span class="badge badge-warn" title="Overdue label only — does not block payment">{{ d.overdue_days }}d late</span>
+              <span class="badge badge-warn" title="Overdue label only — does not block payment">{{ d.overdue_days }}d overdue</span>
             {% endif %}
           </td>
           <td>
@@ -208,7 +202,7 @@
             {% endif %}
           </td>
           <td class="text-right">
-            <a class="btn btn-sm" href="{{ url_for('document_detail', doc_id=d.id) }}">Review</a>
+            <a class="btn btn-sm" href="{{ url_for('document_detail', doc_id=d.id) }}">Open</a>
           </td>
         </tr>
         {% endfor %}
