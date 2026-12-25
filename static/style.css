@@ -701,9 +701,53 @@ tbody tr:last-child td { border-bottom: none; }
 .muted { color: var(--ink-muted); font-size: 0.87rem; }
 .mono { font-family: "SFMono-Regular", Consolas, monospace; font-size: 0.84rem; }
 .mt-1 { margin-top: 0.7rem; }
+.mt-xs { margin-top: 0.25rem; }
 .mb-1 { margin-bottom: 0.75rem; }
 .mb-0 { margin-bottom: 0; }
 .ml-xs { margin-left: 0.4rem; }
+.kpi-value-sm { font-size: 1.25rem; display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
+.reason-banner {
+  background: var(--blue-soft);
+  border: 1px solid var(--blue-tint);
+  border-left: 4px solid var(--blue);
+  border-radius: var(--radius-sm);
+  padding: 0.85rem 1.1rem;
+  margin-bottom: 1.2rem;
+  font-size: 0.94rem;
+  color: var(--ink);
+}
+.card-accent-orange { border-left: 4px solid var(--orange); }
+.account-compare {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+  flex-wrap: wrap;
+  padding: 0.85rem 1rem;
+  background: var(--orange-soft);
+  border: 1px solid var(--orange-tint);
+  border-radius: var(--radius-sm);
+}
+.finding-item {
+  border-top: 1px solid var(--border);
+  padding-top: 0.85rem;
+  margin-top: 0.85rem;
+}
+.finding-item:first-of-type { border-top: none; padding-top: 0; margin-top: 0; }
+.override-details summary {
+  cursor: pointer;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--ink-muted);
+  padding: 0.45rem 0;
+  user-select: none;
+}
+.override-details summary:hover { color: var(--blue); }
+.decision-locked {
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.9rem 1.05rem;
+}
 .empty-pad { padding: 2rem 1.25rem; text-align: center; margin: 0; }
 .gap-row { display: flex; gap: 0.55rem; flex-wrap: wrap; align-items: center; }
 

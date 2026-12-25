@@ -1,22 +1,38 @@
 {% extends "base.html" %}
 {% block title %}Two-Step IBAN Change — Document #{{ doc.id }}{% endblock %}
 {% block content %}
-<div class="mb-1"><a href="{{ url_for('document_detail', doc_id=doc.id) }}">&larr; Back to Document #{{ doc.id }}</a></div>
+<div class="page-title-row">
+  <div>
+    <a class="muted" href="{{ url_for('document_detail', doc_id=doc.id) }}">&larr; Back to Document #{{ doc.id }}</a>
+    <h1 class="page-title mt-1">Bank Account Change (Two-Step Check)</h1>
+    <p class="page-subtitle">Old account to new account — requires calling the known contact and confirming a 6-digit OTP before saving to the database.</p>
+  </div>
+</div>
 
-<div class="card">
-  <h2>Two-Step Trusted-IBAN Verification (Document #{{ doc.id }})</h2>
+<div class="card card-accent-orange">
+  <h2>Step 1: Call Supplier &amp; Confirm</h2>
   <p class="muted mb-1">
-    The new IBAN is taken strictly from this document's verified field
+    The new bank account comes directly from this document's verified text
     (<span class="mono">{{ iban_field_label or 'none' }}</span>) and cannot be typed manually.
     Demo OTP mode is <strong>{% if demo_otp_mode %}ON (Demo only, no SMS is sent){% else %}OFF (default){% endif %}</strong>.
   </p>
 
+  <div class="account-compare mb-1">
+    <div>
+      <span class="kpi-label">Old Saved Account</span>
+      <div class="mono mt-xs">{{ old_iban_masked }}</div>
+    </div>
+    <span class="flow-arrow">&rarr;</span>
+    <div>
+      <span class="kpi-label">New Account</span>
+      <div class="mono mt-xs">{{ new_iban_masked }}</div>
+    </div>
+  </div>
+
   <div class="kv-grid mb-1">
     <div class="kv-key">Supplier</div><div>{{ supplier_name or '-' }}</div>
-    <div class="kv-key">Current Trusted IBAN</div><div class="mono">{{ old_iban_masked }}</div>
-    <div class="kv-key">Proposed New IBAN</div><div class="mono">{{ new_iban_masked }}</div>
-    <div class="kv-key">Trusted Phone</div><div class="mono">{{ matched_sup.phone if matched_sup and matched_sup.phone else '(none stored)' }}</div>
-    <div class="kv-key">Trusted Email</div><div class="mono">{{ matched_sup.email if matched_sup and matched_sup.email else '(none stored)' }}</div>
+    <div class="kv-key">Known Phone</div><div class="mono">{{ matched_sup.phone if matched_sup and matched_sup.phone else '(none stored)' }}</div>
+    <div class="kv-key">Known Email</div><div class="mono">{{ matched_sup.email if matched_sup and matched_sup.email else '(none stored)' }}</div>
   </div>
 
   {% if not demo_otp_mode %}

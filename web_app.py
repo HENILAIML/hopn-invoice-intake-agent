@@ -354,9 +354,9 @@ def create_app(
         "FAILED": "Failed",
     }
     _ACTION_LABELS = {
-        "APPROVE_FOR_PAYMENT": "Pay",
-        "ASK_SUPPLIER": "Ask Supplier",
-        "FLAG_AS_SUSPICIOUS": "Hold",
+        "APPROVE_FOR_PAYMENT": "Approve to Pay",
+        "ASK_SUPPLIER": "Message Supplier",
+        "FLAG_AS_SUSPICIOUS": "Hold for Review",
         "REJECT": "Reject",
     }
     _TYPE_LABELS = {
@@ -653,7 +653,22 @@ def create_app(
         selected_field = (request.args.get("highlight") or "").strip()
         preview_page = request.args.get("page", default=1, type=int) or 1
         sup_name, verified_iban, iban_field_label = _extract_verified_iban_from_doc(doc)
-        has_iban_change_flow = bool(verified_iban and sup_name)
+        has_iban_mismatch = any(
+            f.get("code") == "iban_mismatch" and not f.get("resolved")
+            for f in masked_findings
+        )
+        # Only show two-step bank-change UI for bank-change letters or open IBAN mismatches — never normal invoices.
+        has_iban_change_flow = bool(
+            verified_iban
+            and sup_name
+            and (doc.get("document_type") == "supplier_letter" or has_iban_mismatch)
+        )
+        old_trusted_iban_masked = None
+        if has_iban_change_flow:
+            for sup in get_trusted_suppliers(cfg.db_path):
+                if (sup.get("name") or "").lower() == sup_name.lower() and sup.get("trusted_iban"):
+                    old_trusted_iban_masked = mask_iban(sup["trusted_iban"])
+                    break
 
         check_counts = {
             "passed": sum(1 for c in masked_checks if c.get("status") == "PASSED"),
@@ -674,6 +689,7 @@ def create_app(
             preview_page=preview_page,
             has_iban_change_flow=has_iban_change_flow,
             iban_field_label=iban_field_label,
+            old_trusted_iban_masked=old_trusted_iban_masked,
             verified_iban_masked=mask_iban(verified_iban) if verified_iban else None,
             demo_otp_mode=cfg.demo_otp_mode,
         )

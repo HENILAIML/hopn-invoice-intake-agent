@@ -222,6 +222,12 @@ def test_list_filters_approve_once_refuse_twice_and_bank_letter_blocked(
     assert "never be approved for payment" in res_let.get_data(as_text=True)
     assert not (settings.outbox_dir / f"payment_doc_{r5['document_id']}.json").exists()
 
+    # Normal matching invoice (#2) must NOT show the two-step bank-change card; bank letter (#5) MUST show it
+    normal_detail = client.get(f"/documents/{r2['document_id']}").get_data(as_text=True)
+    letter_detail = client.get(f"/documents/{r5['document_id']}").get_data(as_text=True)
+    assert "Start Two-Step Verification" not in normal_detail
+    assert "Start Two-Step Verification" in letter_detail
+
     # Ensure zero full IBANs leak in list, detail, audit, or flash messages
     for url in ("/", f"/documents/{r1['document_id']}", f"/documents/{r2['document_id']}", f"/documents/{r5['document_id']}", "/audit"):
         html = client.get(url).get_data(as_text=True)
