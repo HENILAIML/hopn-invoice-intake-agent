@@ -102,9 +102,7 @@ code {
 /* ---------- Topbar ---------- */
 .topbar-accent {
   height: 3px;
-  background: linear-gradient(90deg, #2563eb 0%, #4f46e5 32%, #ea580c 66%, #dc2626 100%);
-  background-size: 200% 100%;
-  animation: shimmerLine 6.5s linear infinite;
+  background: var(--blue);
 }
 
 .topbar {
@@ -127,8 +125,8 @@ code {
   width: 34px;
   height: 34px;
   border-radius: 10px;
-  background: linear-gradient(135deg, #2563eb 0%, #4f46e5 100%);
-  box-shadow: 0 6px 16px -4px rgba(37, 99, 235, 0.45);
+  background: var(--blue);
+  box-shadow: 0 4px 12px -4px rgba(37, 99, 235, 0.42);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -349,8 +347,8 @@ code {
   height: 50px;
   margin: 0 auto 0.95rem;
   border-radius: 15px;
-  background: linear-gradient(135deg, #2563eb 0%, #4f46e5 100%);
-  box-shadow: 0 10px 24px -8px rgba(37, 99, 235, 0.55);
+  background: var(--blue);
+  box-shadow: 0 8px 20px -8px rgba(37, 99, 235, 0.45);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -554,7 +552,7 @@ tbody tr:hover { background: var(--blue-soft); }
 tbody tr:last-child td { border-bottom: none; }
 
 .doc-title { display: block; font-weight: 600; color: var(--ink); font-size: 0.93rem; }
-.doc-file { display: block; font-size: 0.75rem; color: var(--ink-faint); font-family: "SFMono-Regular", Consolas, monospace; margin-top: 0.12rem; }
+.doc-file { display: block; font-size: 0.78rem; color: var(--ink-muted); margin-top: 0.12rem; }
 .text-right { text-align: right; }
 .tabular { font-variant-numeric: tabular-nums; }
 .nowrap { white-space: nowrap; }
@@ -714,7 +712,7 @@ tbody tr:last-child td { border-bottom: none; }
 .demo-code { font-family: "SFMono-Regular", Consolas, monospace; font-size: 1.4rem; font-weight: 700; letter-spacing: 0.2em; background: #ffffff; color: var(--blue); border: 1.5px dashed var(--blue); padding: 0.48rem 0.9rem; display: inline-block; border-radius: var(--radius-sm); margin-top: 0.35rem; }
 
 .muted { color: var(--ink-muted); font-size: 0.87rem; }
-.mono { font-family: "SFMono-Regular", Consolas, monospace; font-size: 0.84rem; }
+.mono { font-variant-numeric: tabular-nums; font-size: 0.9rem; }
 .mt-1 { margin-top: 0.7rem; }
 .mt-xs { margin-top: 0.25rem; }
 .mb-1 { margin-bottom: 0.75rem; }

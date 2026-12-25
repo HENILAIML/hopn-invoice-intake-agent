@@ -13,7 +13,7 @@
   <h2>Step 1: Call Supplier &amp; Confirm</h2>
   <p class="muted mb-1">
     The new bank account comes directly from this document's verified text
-    (<span class="mono">{{ iban_field_label or 'none' }}</span>) and cannot be typed manually.
+    (<strong>{{ iban_field_label|friendly_field if iban_field_label else 'None' }}</strong>) and cannot be typed manually.
     Demo OTP mode is <strong>{% if demo_otp_mode %}ON (Demo only, no SMS is sent){% else %}OFF (default){% endif %}</strong>.
   </p>
 

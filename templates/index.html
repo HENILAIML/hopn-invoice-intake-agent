@@ -31,20 +31,17 @@
   </a>
   <span class="summary-sep" aria-hidden="true"></span>
   <a class="pill-tab {% if status_filter == 'PENDING_APPROVAL' %}is-active{% endif %}" href="{{ url_for('index', status='PENDING_APPROVAL') }}">
-    Pending <span class="pill-count">{{ counts.PENDING_APPROVAL }}</span>
+    Ready to Pay <span class="pill-count">{{ counts.PENDING_APPROVAL }}</span>
   </a>
   <a class="pill-tab {% if overdue_filter == '1' %}is-active{% endif %}" href="{{ url_for('index', overdue='1') }}">
     Overdue <span class="pill-count">{{ counts.OVERDUE }}</span>
   </a>
   <a class="pill-tab {% if status_filter == 'NEEDS_CLARIFICATION' %}is-active{% endif %}" href="{{ url_for('index', status='NEEDS_CLARIFICATION') }}">
-    Needs Info <span class="pill-count">{{ counts.NEEDS_CLARIFICATION }}</span>
-  </a>
-  <a class="pill-tab {% if status_filter == 'FLAGGED' %}is-active{% endif %}" href="{{ url_for('index', status='FLAGGED') }}">
-    Flagged <span class="pill-count">{{ counts.FLAGGED }}</span>
+    Needs Review <span class="pill-count">{{ counts.NEEDS_CLARIFICATION + counts.FLAGGED }}</span>
   </a>
   <span class="summary-sep" aria-hidden="true"></span>
-  <a class="pill-tab {% if status_filter == 'APPROVED' %}is-active{% endif %}" href="{{ url_for('index', status='APPROVED') }}" title="Approved for payment (mock file only)">
-    Approved / Paid <span class="pill-count">{{ counts.APPROVED }}</span>
+  <a class="pill-tab {% if status_filter == 'APPROVED' %}is-active{% endif %}" href="{{ url_for('index', status='APPROVED') }}">
+    Paid <span class="pill-count">{{ counts.APPROVED }}</span>
   </a>
   <a class="pill-tab {% if status_filter == 'REJECTED' %}is-active{% endif %}" href="{{ url_for('index', status='REJECTED') }}">
     Rejected <span class="pill-count">{{ counts.REJECTED }}</span>
@@ -210,8 +207,8 @@
         {% for d in docs %}
         <tr>
           <td>
-            <span class="doc-title">{{ d.filename|short_filename }}</span>
-            <span class="doc-file">{{ d.document_type|short_type }} &middot; {{ d.filename }}</span>
+            <span class="doc-title">{{ (d.display_name or d.filename)|short_filename }}</span>
+            <span class="doc-file">{{ d.document_type|short_type }} &middot; {{ d.display_name or d.filename }}</span>
           </td>
           <td>{{ d.supplier_name or '-' }}</td>
           <td class="mono tabular muted">{{ d.invoice_date_iso or '-' }}</td>
@@ -226,18 +223,28 @@
           <td>
             {% if d.status == 'APPROVED' %}
               <span class="badge badge-ok">
-                <span class="badge-dot" aria-hidden="true"></span>Approved
+                <span class="badge-dot" aria-hidden="true"></span>Paid
               </span>
             {% elif d.status == 'PENDING_APPROVAL' %}
-              <span class="badge badge-warn badge-pulse">
-                <span class="badge-dot" aria-hidden="true"></span>Pending
+              <span class="badge badge-ok badge-pulse">
+                <span class="badge-dot" aria-hidden="true"></span>Ready to Pay
               </span>
-            {% elif d.status in ('FLAGGED', 'REJECTED', 'FAILED') %}
-              <span class="badge badge-bad {% if d.status == 'FLAGGED' %}badge-pulse{% endif %}">
-                <span class="badge-dot" aria-hidden="true"></span>{{ d.status|short_status }}
+            {% elif d.status == 'REJECTED' %}
+              <span class="badge badge-bad">
+                <span class="badge-dot" aria-hidden="true"></span>Rejected
+              </span>
+            {% elif d.status == 'ON_HOLD' %}
+              <span class="badge badge-muted">
+                <span class="badge-dot" aria-hidden="true"></span>On Hold
+              </span>
+            {% elif d.status == 'AWAITING_SUPPLIER' %}
+              <span class="badge badge-muted">
+                <span class="badge-dot" aria-hidden="true"></span>Waiting
               </span>
             {% else %}
-              <span class="badge badge-info">{{ d.status|short_status }}</span>
+              <span class="badge badge-warn">
+                <span class="badge-dot" aria-hidden="true"></span>Needs Review
+              </span>
             {% endif %}
             {% if d.overdue %}
               <span class="badge badge-warn" title="Overdue label only — does not block payment">{{ d.overdue_days }}d overdue</span>

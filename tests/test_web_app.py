@@ -207,7 +207,7 @@ def test_list_filters_approve_once_refuse_twice_and_bank_letter_blocked(
     res_ok = client.post(f"/documents/{r1['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
     assert res_ok.status_code == 200
     assert (settings.outbox_dir / f"payment_doc_{r1['document_id']}.json").exists()
-    assert "APPROVED" in res_ok.get_data(as_text=True)
+    assert "Paid" in res_ok.get_data(as_text=True)
     assert "Download JSON" not in res_ok.get_data(as_text=True)
     out_res = client.get(f"/documents/{r1['document_id']}/output")
     assert out_res.status_code == 200
@@ -313,7 +313,7 @@ def test_ui_otp_demo_off_wrong_expiry_lockout_equal_iban_and_recheck(seeded_db: 
 
     # Unverified IBAN mismatch invoice cannot be paid
     res_block = client.post(f"/documents/{r_new['document_id']}/override", data={"csrf_token": tok, "action": "APPROVE_FOR_PAYMENT", "reason": "pay"}, follow_redirects=True)
-    assert "PENDING_APPROVAL" in res_block.get_data(as_text=True)
+    assert "Ready to Pay" in res_block.get_data(as_text=True)
     assert not (settings.outbox_dir / f"payment_doc_{r_new['document_id']}.json").exists()
 
     # Step 1: create challenge (IBAN comes strictly from doc, not typed form)
@@ -361,9 +361,9 @@ def test_ui_otp_demo_off_wrong_expiry_lockout_equal_iban_and_recheck(seeded_db: 
     assert "Trusted IBAN updated" in res_ok.get_data(as_text=True)
 
     res_rch = client.post(f"/documents/{r_new['document_id']}/recheck", data={"csrf_token": tok}, follow_redirects=True)
-    assert "PENDING_APPROVAL" in res_rch.get_data(as_text=True)
+    assert "Status: Ready to Pay" in res_rch.get_data(as_text=True) or "Ready to Pay" in res_rch.get_data(as_text=True)
     res_app = client.post(f"/documents/{r_new['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
-    assert "APPROVED" in res_app.get_data(as_text=True)
+    assert "Paid" in res_app.get_data(as_text=True)
     assert (settings.outbox_dir / f"payment_doc_{r_new['document_id']}.json").exists()
 
 
@@ -432,7 +432,7 @@ def test_ui_redesign_controls_eye_toggle_and_csp(
 
     _login(client, "alice", "approver-pass-test")
     dash_html = client.get("/").get_data(as_text=True)
-    for label in ("Pending", "Flagged", "Overdue", "Approved", "Rejected", "Filters", "Issue Date"):
+    for label in ("Ready to Pay", "Needs Review", "Overdue", "Paid", "Rejected", "Filters", "Issue Date"):
         assert label in dash_html
 
     overdue_html = client.get("/?overdue=1").get_data(as_text=True)
@@ -506,9 +506,9 @@ def test_edit_after_reject_on_hold_waiting_keeps_approved_locked(
         data={"csrf_token": tok, "action": "REJECT", "reason": "bad total initially"},
         follow_redirects=True,
     )
-    assert "REJECTED" in r_rej.get_data(as_text=True)
+    assert "Rejected" in r_rej.get_data(as_text=True)
 
-    # While still REJECTED, 'Fix a Value' form IS visible (unlike APPROVED)
+    # While still REJECTED, 'Fix a Value' form IS visible (unlike Paid)
     rej_html = client.get(f"/documents/{r4['document_id']}").get_data(as_text=True)
     assert "Save Fix &amp; Recheck" in rej_html
 
@@ -516,13 +516,13 @@ def test_edit_after_reject_on_hold_waiting_keeps_approved_locked(
     r_direct = client.post(f"/documents/{r4['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
     assert "already decided" in r_direct.get_data(as_text=True)
 
-    # Fix #4 total to match arithmetic (605.00) -> checks rerun -> moves to PENDING_APPROVAL
+    # Fix #4 total to match arithmetic (605.00) -> checks rerun -> moves to Ready to Pay
     res_fix = client.post(
         f"/documents/{r4['document_id']}/correct",
         data={"csrf_token": tok, "field_path": "total", "new_value": "605.00", "reason": "Corrected total after supplier confirmed"},
         follow_redirects=True,
     )
-    assert "Corrected total. New status: PENDING_APPROVAL" in res_fix.get_data(as_text=True)
+    assert "Updated Total Amount. Status is now Ready to Pay." in res_fix.get_data(as_text=True)
 
     # Prior REJECTED history remains intact in immutable audit_log
     audit_html = client.get("/audit").get_data(as_text=True)
@@ -531,7 +531,7 @@ def test_edit_after_reject_on_hold_waiting_keeps_approved_locked(
 
     # Now clean #4 can be approved once -> payment JSON created
     res_final = client.post(f"/documents/{r4['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
-    assert "APPROVED" in res_final.get_data(as_text=True)
+    assert "Paid" in res_final.get_data(as_text=True)
     assert (settings.outbox_dir / f"payment_doc_{r4['document_id']}.json").exists()
 
 
@@ -615,11 +615,11 @@ def test_add_new_verified_supplier_unlocks_payment_and_blocks_duplicates(
     )
     html_add = r_add.get_data(as_text=True)
     assert "Added verified supplier" in html_add
-    assert "PENDING_APPROVAL" in html_add
+    assert "Ready to Pay" in html_add
     assert new_sup_iban not in html_add
 
     r_pay = client.post(f"/documents/{res['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
-    assert "APPROVED" in r_pay.get_data(as_text=True)
+    assert "Paid" in r_pay.get_data(as_text=True)
     assert (settings.outbox_dir / f"payment_doc_{res['document_id']}.json").exists()
 
 
@@ -651,7 +651,7 @@ def test_reopen_approved_archives_payment_keeps_audit_and_reruns_checks(
         data={"csrf_token": tok, "reason": "Need to update payment reference"},
         follow_redirects=True,
     )
-    assert "Reopened: APPROVED -&gt; PENDING_APPROVAL" in r_reopen.get_data(as_text=True)
+    assert "Reopened from Paid to Ready to Pay." in r_reopen.get_data(as_text=True)
     assert not pay_file.exists()
     archived = list((settings.outbox_dir / "superseded").glob(f"payment_doc_{r1['document_id']}_*.json"))
     assert len(archived) == 1
@@ -660,13 +660,15 @@ def test_reopen_approved_archives_payment_keeps_audit_and_reruns_checks(
     audit_html = client.get("/audit").get_data(as_text=True)
     assert "Need to update payment reference" in audit_html
 
-    # Edit payment reference cleanly & re-approve
+    # Edit payment reference cleanly & re-approve (friendly label, never raw key)
     r_edit = client.post(
         f"/documents/{r1['document_id']}/correct",
         data={"csrf_token": tok, "field_path": "payment_reference", "new_value": "REF-UPDATED-101", "reason": "Updated per email"},
         follow_redirects=True,
     )
-    assert "Corrected payment_reference" in r_edit.get_data(as_text=True)
+    edit_html = r_edit.get_data(as_text=True)
+    assert "Updated Payment Reference." in edit_html
+    assert "payment_reference" not in edit_html.split('name="field_path"')[0]
     r_repay = client.post(f"/documents/{r1['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
-    assert "APPROVED" in r_repay.get_data(as_text=True)
+    assert "Paid" in r_repay.get_data(as_text=True)
     assert pay_file.exists()

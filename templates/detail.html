@@ -4,11 +4,11 @@
 <div class="page-title-row">
   <div>
     <a class="muted" href="{{ url_for('index') }}">&larr; Back to Documents</a>
-    <h1 class="page-title mt-1">{{ doc.filename|short_filename }}</h1>
+    <h1 class="page-title mt-1">{{ (doc.display_name or doc.filename)|short_filename }}</h1>
     <p class="page-subtitle">
       {{ doc.document_type|short_type }}
       {% if doc.supplier_name %}&middot; {{ doc.supplier_name }}{% endif %}
-      &middot; <span class="mono">{{ doc.filename }}</span>
+      &middot; {{ doc.display_name or doc.filename }}
     </p>
   </div>
   <div class="toolbar-actions">
@@ -22,13 +22,13 @@
     <div class="kpi-label">Status</div>
     <div class="kpi-value kpi-value-sm">
       {% if doc.status == 'APPROVED' %}
-        <span class="badge badge-ok"><span class="badge-dot" aria-hidden="true"></span>Approved</span>
+        <span class="badge badge-ok"><span class="badge-dot" aria-hidden="true"></span>Paid</span>
       {% elif doc.status == 'PENDING_APPROVAL' %}
-        <span class="badge badge-warn badge-pulse"><span class="badge-dot" aria-hidden="true"></span>Pending</span>
-      {% elif doc.status in ('FLAGGED', 'REJECTED', 'FAILED') %}
-        <span class="badge badge-bad"><span class="badge-dot" aria-hidden="true"></span>{{ doc.status|short_status }}</span>
+        <span class="badge badge-ok badge-pulse"><span class="badge-dot" aria-hidden="true"></span>Ready to Pay</span>
+      {% elif doc.status == 'REJECTED' %}
+        <span class="badge badge-bad"><span class="badge-dot" aria-hidden="true"></span>Rejected</span>
       {% else %}
-        <span class="badge badge-info">{{ doc.status|short_status }}</span>
+        <span class="badge badge-warn"><span class="badge-dot" aria-hidden="true"></span>{{ doc.status|short_status }}</span>
       {% endif %}
       {% if doc.overdue %}
         <span class="badge badge-warn ml-xs">{{ doc.overdue_days }}d overdue</span>
@@ -223,7 +223,7 @@
       <div class="finding-item">
         <div class="gap-row">
           <span class="badge {% if f.resolved %}badge-ok{% else %}badge-bad{% endif %}">{{ 'Resolved' if f.resolved else 'Open' }}</span>
-          <strong>{{ f.code.replace('_', ' ')|title }}</strong>
+          <strong>{{ f.code|friendly_code }}</strong>
         </div>
         <p class="mt-1 mb-0">{{ f.message }}</p>
         {% if f.resolved %}
@@ -260,7 +260,7 @@
         <tbody>
           {% for cor in corrections %}
           <tr>
-            <td class="mono">{{ cor.field_path }}</td>
+            <td>{{ cor.field_path|friendly_field }}</td>
             <td class="mono muted">{{ cor.original_value }}</td>
             <td class="mono"><strong>{{ cor.corrected_value }}</strong></td>
             <td>{{ cor.corrected_by }}</td>
@@ -340,7 +340,7 @@
             {% for fld in fields %}
             <tr>
               <td>
-                <strong>{{ fld.label.replace('_', ' ')|title }}</strong>
+                <strong>{{ fld.label|friendly_field }}</strong>
                 <span class="doc-file">{{ fld.evidence }}</span>
               </td>
               <td class="mono">{{ fld.value }}</td>
@@ -377,7 +377,7 @@
           <tbody>
             {% for c in checks %}
             <tr>
-              <td><strong>{{ c.name.replace('_', ' ')|title }}</strong></td>
+              <td><strong>{{ c.name|friendly_code }}</strong></td>
               <td>
                 {% if c.status == 'PASSED' %}<span class="badge badge-ok">Passed</span>
                 {% elif c.status == 'FAILED' %}<span class="badge badge-bad">Failed</span>

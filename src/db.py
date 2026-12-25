@@ -200,6 +200,18 @@ def init_db(db_path: Path) -> None:
             conn.execute("ALTER TABLE executions ADD COLUMN status TEXT NOT NULL DEFAULT 'SUCCEEDED'")
         if "error_message" not in cols:
             conn.execute("ALTER TABLE executions ADD COLUMN error_message TEXT")
+        doc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(documents)").fetchall()}
+        if "display_name" not in doc_cols:
+            conn.execute("ALTER TABLE documents ADD COLUMN display_name TEXT")
+    finally:
+        conn.close()
+
+
+def set_document_display_name(db_path: Path, doc_id: int, display_name: str) -> None:
+    """Persist a sanitized human-facing filename without altering the random UUID file path on disk."""
+    conn = connect(db_path)
+    try:
+        conn.execute("UPDATE documents SET display_name = ? WHERE id = ?", (display_name, doc_id))
     finally:
         conn.close()
 
@@ -364,7 +376,8 @@ def list_documents(db_path: Path) -> list[dict[str, Any]]:
     try:
         rows = conn.execute(
             """
-            SELECT id, filename, document_type, status, proposed_action,
+            SELECT id, filename, COALESCE(display_name, filename) AS display_name,
+                   document_type, status, proposed_action,
                    confidence, overdue, overdue_days, supplier_name,
                    invoice_number, invoice_date_iso, due_date_iso, currency, total, decided_action, decided_by,
                    error_message, created_at

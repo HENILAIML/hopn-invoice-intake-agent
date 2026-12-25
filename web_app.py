@@ -78,6 +78,7 @@ from src.db import (
     init_db,
     list_documents,
     seed_trusted_suppliers,
+    set_document_display_name,
 )
 from src.executor import ExecutionFailedError, ExecutionRefusedError, retry_execution
 from src.extractor import GeminiExtractor, ReplayExtractor
@@ -350,7 +351,7 @@ def _friendly_error_message(msg: str) -> str:
     low = msg.lower()
     if "approve_for_payment is allowed only in pending_approval" in low:
         return (
-            "This bill cannot be paid yet because it still has open issues (only bills marked Pending / PENDING_APPROVAL can be approved to pay). "
+            "This bill cannot be paid yet because it still has open issues (only bills marked Ready to Pay can be paid). "
             "Please fix or resolve every issue listed under Issues Found, then try again."
         )
     if "never be approved for payment" in low:
@@ -393,6 +394,18 @@ def _friendly_error_message(msg: str) -> str:
     if "no recording found" in low or "missing recording" in low:
         return "Offline replay mode has no saved response for this new PDF. Set GEMINI_API_KEY in .env and restart to scan new PDFs live."
     return msg
+
+
+def _sanitize_display_name(raw_name: str | None) -> str:
+    """Return a clean, safe display filename (no directories or special characters)."""
+    base = Path((raw_name or "").replace("\\", "/")).name.strip()
+    cleaned = re.sub(r"[^A-Za-z0-9._() -]+", "_", base)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ._")
+    if not cleaned:
+        return "uploaded_invoice.pdf"
+    if not cleaned.lower().endswith(".pdf"):
+        cleaned = f"{cleaned}.pdf"
+    return cleaned[:120]
 
 
 def _safe_error_text(exc: Exception, settings: Settings) -> str:
@@ -452,19 +465,19 @@ def create_app(
         return response
 
     _STATUS_LABELS = {
-        "PENDING_APPROVAL": "Pending",
-        "NEEDS_CLARIFICATION": "Needs Info",
-        "FLAGGED": "Flagged",
-        "APPROVED": "Approved",
+        "PENDING_APPROVAL": "Ready to Pay",
+        "NEEDS_CLARIFICATION": "Needs Review",
+        "FLAGGED": "Needs Review",
+        "APPROVED": "Paid",
         "REJECTED": "Rejected",
         "ON_HOLD": "On Hold",
         "AWAITING_SUPPLIER": "Waiting",
-        "FAILED": "Failed",
+        "FAILED": "Needs Review",
     }
     _ACTION_LABELS = {
         "APPROVE_FOR_PAYMENT": "Approve to Pay",
         "ASK_SUPPLIER": "Message Supplier",
-        "FLAG_AS_SUSPICIOUS": "Hold for Review",
+        "FLAG_AS_SUSPICIOUS": "Put on Hold",
         "REJECT": "Reject",
     }
     _TYPE_LABELS = {
@@ -472,6 +485,93 @@ def create_app(
         "supplier_letter": "Bank Letter",
         "other": "Other",
     }
+    _FIELD_LABELS = {
+        "supplier_name": "Supplier Name",
+        "invoice_number": "Invoice Number",
+        "invoice_date": "Invoice Date",
+        "due_date": "Due Date",
+        "currency": "Currency",
+        "subtotal": "Subtotal",
+        "discount": "Discount",
+        "charges": "Charges",
+        "vat_amount": "VAT Amount",
+        "total": "Total Amount",
+        "iban": "Bank Account (IBAN)",
+        "new_iban": "New Bank Account (IBAN)",
+        "old_iban": "Old Bank Account (IBAN)",
+        "effective_date": "Effective Date",
+        "payment_reference": "Payment Reference",
+        "description": "Description",
+        "quantity": "Quantity",
+        "unit_price": "Unit Price",
+        "line_total": "Line Total",
+        "vat_rate": "VAT Rate",
+        "bank_change_letter.new_iban": "New Bank Account (IBAN)",
+        "invoice.iban": "Bank Account (IBAN)",
+    }
+    _CODE_LABELS = {
+        "confirmed_duplicate": "Duplicate Invoice",
+        "possible_duplicate": "Possible Duplicate",
+        "iban_mismatch": "Different Bank Account",
+        "invalid_iban": "Invalid Bank Account",
+        "unknown_supplier": "New Supplier",
+        "no_trusted_iban": "No Saved Bank Account",
+        "bank_change_announced": "Bank Account Change Request",
+        "hidden_text": "Hidden Text Found",
+        "instruction_phrase": "Suspicious Instructions",
+        "arithmetic_mismatch": "Totals Do Not Match",
+        "conflicting_totals": "Two Different Totals",
+        "bad_date_order": "Due Date Before Invoice Date",
+        "future_invoice_date": "Future Invoice Date",
+        "credit_note_or_negative": "Credit Note or Negative Amount",
+        "mixed_currencies": "Multiple Currencies",
+        "non_two_decimal_currency": "Special Currency Format",
+        "missing_required_field": "Missing Information",
+        "unverified_evidence": "Could Not Confirm Quote",
+        "uncertain_value": "Unclear Value",
+        "unknown_document_type": "Unknown Document Type",
+        "sum_of_lines_equals_subtotal": "Items Match Subtotal",
+        "vat_per_rate_group": "Tax Calculation",
+        "total_equation": "Final Total Calculation",
+        "duplicate_check": "Duplicate Check",
+        "iban_check_digits": "Bank Account Format",
+        "iban_trusted_match": "Matches Saved Bank Account",
+        "future_invoice_date": "Invoice Date Check",
+        "date_order": "Due Date Check",
+        "overdue_label": "Overdue Check",
+        "instruction_phrases": "Suspicious Text Check",
+        "currency_decimals": "Currency Format",
+    }
+
+    @app.template_filter("friendly_field")
+    def _friendly_field(val: str | None) -> str:
+        """Format any extracted or corrected field key into plain English (e.g. Payment Reference)."""
+        if not val:
+            return "-"
+        s = str(val).strip()
+        if s in _FIELD_LABELS:
+            return _FIELD_LABELS[s]
+        if s.startswith("line_items."):
+            parts = s.split(".")
+            if len(parts) == 3:
+                return f"Line {parts[1]} {_FIELD_LABELS.get(parts[2], parts[2].replace('_', ' ').title())}"
+        if s.startswith("Line "):
+            parts = s.split(" ", 2)
+            if len(parts) == 3:
+                return f"Line {parts[1]} {_FIELD_LABELS.get(parts[2], parts[2].replace('_', ' ').title())}"
+        return s.replace("_", " ").replace(".", " ").title()
+
+    @app.template_filter("friendly_code")
+    def _friendly_code(val: str | None) -> str:
+        """Format any finding or check identifier into plain English."""
+        if not val:
+            return "-"
+        s = str(val).strip()
+        if s in _CODE_LABELS:
+            return _CODE_LABELS[s]
+        if s.startswith("line_item_"):
+            return f"Item {s.replace('line_item_', '')} Check"
+        return s.replace("_", " ").title()
 
     @app.template_filter("short_status")
     def _short_status(val: str | None) -> str:
@@ -683,7 +783,8 @@ def create_app(
             return redirect(url_for("index"))
 
         upload_dir.mkdir(parents=True, exist_ok=True)
-        # Never trust client-supplied filenames or paths; generate a random UUID filename.
+        # Never trust client-supplied filenames or paths; generate a random UUID filename on disk.
+        display_name = _sanitize_display_name(upload_file.filename)
         safe_name = f"{uuid.uuid4().hex}.pdf"
         saved_path = upload_dir / safe_name
         upload_file.save(str(saved_path))
@@ -692,7 +793,7 @@ def create_app(
         try:
             as_of = date.fromisoformat(as_of_raw) if as_of_raw else date.today()
         except ValueError:
-            flash("Invalid as-of date format; expected YYYY-MM-DD.", "error")
+            flash("Invalid check date format. Please pick a valid date.", "error")
             return redirect(url_for("index"))
 
         try:
@@ -705,12 +806,15 @@ def create_app(
                 settings=cfg,
                 mongo_logger=MongoRunLogger(cfg),
             )
+            set_document_display_name(cfg.db_path, res["document_id"], display_name)
             if res["status"] == "FAILED":
-                flash(mask_ibans_in_text(f"Document #{res['document_id']} failed: {res.get('error')}"), "error")
+                raw_err = mask_ibans_in_text(redact_secrets(str(res.get("error") or ""), cfg))
+                friendly_err = _friendly_error_message(raw_err)
+                flash(f"Could not finish reading {display_name}: {friendly_err}", "error")
             else:
                 flash(
                     mask_ibans_in_text(
-                        f"Processed document #{res['document_id']}: {res['status']} / {res['proposed_action']}."
+                        f"Checked {display_name}. Status: {_short_status(res['status'])}."
                     ),
                     "success",
                 )
@@ -944,7 +1048,12 @@ def create_app(
                 outbox_dir=cfg.outbox_dir,
                 hold_dir=cfg.hold_dir,
             )
-            flash(mask_ibans_in_text(f"Approved: {res['action']} ({res['new_status']}). {res['execution']['result']}"), "success")
+            flash(
+                mask_ibans_in_text(
+                    f"Saved: {_short_action(res['action'])}. Status is now {_short_status(res['new_status'])}."
+                ),
+                "success",
+            )
         except (ApprovalError, ExecutionRefusedError, ExecutionFailedError) as exc:
             flash(_safe_error_text(exc, cfg), "error")
         return redirect(url_for("document_detail", doc_id=doc_id))
@@ -965,7 +1074,12 @@ def create_app(
                 outbox_dir=cfg.outbox_dir,
                 hold_dir=cfg.hold_dir,
             )
-            flash(mask_ibans_in_text(f"Overrode to {res['action']} ({res['new_status']}). {res['execution']['result']}"), "success")
+            flash(
+                mask_ibans_in_text(
+                    f"Decision changed to {_short_action(res['action'])}. Status is now {_short_status(res['new_status'])}."
+                ),
+                "success",
+            )
         except (ApprovalError, ExecutionRefusedError, ExecutionFailedError) as exc:
             flash(_safe_error_text(exc, cfg), "error")
         return redirect(url_for("document_detail", doc_id=doc_id))
@@ -977,7 +1091,9 @@ def create_app(
         note = (request.form.get("note") or "").strip()
         try:
             res = resolve_finding(cfg.db_path, doc_id, finding_id, user=session["user"], note=note)
-            flash(f"Finding resolved. Remaining open: {res['remaining_unresolved']}. Status: {res['new_status']}.", "success")
+            rem = res["remaining_unresolved"]
+            rem_msg = "All issues resolved." if rem == 0 else f"{rem} issue(s) left."
+            flash(f"Issue resolved. {rem_msg} Status: {_short_status(res['new_status'])}.", "success")
         except ApprovalError as exc:
             flash(_safe_error_text(exc, cfg), "error")
         return redirect(url_for("document_detail", doc_id=doc_id))
@@ -1000,7 +1116,7 @@ def create_app(
             )
             flash(
                 mask_ibans_in_text(
-                    f"Corrected {res['field_path']}. New status: {res['new_status']} ({res['new_proposed_action']})."
+                    f"Updated {_friendly_field(res['field_path'])}. Status is now {_short_status(res['new_status'])}."
                 ),
                 "success",
             )
@@ -1022,9 +1138,9 @@ def create_app(
                 outbox_dir=cfg.outbox_dir,
                 hold_dir=cfg.hold_dir,
             )
-            extra = " Previous output file archived." if res.get("archived_output_path") else ""
+            extra = " Previous record archived safely." if res.get("archived_output_path") else ""
             flash(
-                f"Reopened: {res['old_status']} -> {res['new_status']} ({res['new_proposed_action']}).{extra}",
+                f"Reopened from {_short_status(res['old_status'])} to {_short_status(res['new_status'])}.{extra}",
                 "success",
             )
         except ApprovalError as exc:
@@ -1037,7 +1153,7 @@ def create_app(
         """Rerun deterministic checks on an undecided document against current trusted records."""
         try:
             res = recheck_document(cfg.db_path, doc_id, user=session["user"])
-            flash(f"Rechecked: {res['old_status']} -> {res['new_status']} ({res['new_proposed_action']}).", "success")
+            flash(f"Checked again. Status: {_short_status(res['new_status'])}.", "success")
         except ApprovalError as exc:
             flash(_safe_error_text(exc, cfg), "error")
         return redirect(url_for("document_detail", doc_id=doc_id))
@@ -1068,7 +1184,7 @@ def create_app(
             msg = f"Added verified supplier {added['name']} ({added['iban_masked']})."
             if doc.get("decided_action") is None:
                 rch = recheck_document(cfg.db_path, doc_id, user=session["user"])
-                msg += f" Rechecked: {rch['new_status']} ({rch['new_proposed_action']})."
+                msg += f" Status is now {_short_status(rch['new_status'])}."
             flash(mask_ibans_in_text(msg), "success")
         except ApprovalError as exc:
             flash(_safe_error_text(exc, cfg), "error")
@@ -1417,7 +1533,7 @@ def create_app(
                     **e,
                     "group": group,
                     "is_pending_or_issue": is_pending_or_issue,
-                    "doc_filename": doc_info["filename"] if doc_info else None,
+                    "doc_filename": (doc_info.get("display_name") or doc_info["filename"]) if doc_info else None,
                     "doc_supplier": doc_info["supplier_name"] if doc_info else None,
                     "doc_invoice_number": doc_info["invoice_number"] if doc_info else None,
                     "doc_type": doc_info["document_type"] if doc_info else None,
