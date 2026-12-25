@@ -548,3 +548,64 @@ def test_discount_proportional_split_across_two_vat_rates() -> None:
     assert by_name["vat_per_rate_group"].status == "PASSED"
     assert by_name["vat_per_rate_group"].expected == "31.20"
     assert by_name["total_equation"].status == "PASSED"
+
+
+def test_discount_line_item_with_matching_header_discount_not_double_counted() -> None:
+    """Invoice printing both a negative Discount line and Subtotal-before-discount + Discount must pass math."""
+    inv = VerifiedInvoiceFields(
+        supplier_name=_vf("Northstar Components Ltd"),
+        invoice_number=_vf("TEST-2026-0042"),
+        invoice_date=_vf("2026-12-26"),
+        due_date=_vf("2027-01-09"),
+        currency=_vf("EUR"),
+        line_items=[
+            VerifiedLineItem(
+                description=_vf("Consulting and implementation services"),
+                quantity=_vf("1"),
+                unit_price=_vf("500.00"),
+                vat_rate=_vf("21%"),
+                line_total=_vf("500.00"),
+            ),
+            VerifiedLineItem(
+                description=_vf("Discount (applied before VAT)"),
+                quantity=_vf("1"),
+                unit_price=_vf("-50.00"),
+                vat_rate=_vf("21%"),
+                line_total=_vf("-50.00"),
+            ),
+        ],
+        subtotal=_vf("500.00"),
+        discount=_vf("-50.00"),
+        vat_amount=_vf("94.50"),
+        total=_vf("544.50"),
+        iban=_vf("DE97999900001111222233"),
+    )
+    summary = run_all_checks(
+        sha256="disc_line_1",
+        extraction=VerifiedExtractionResult(document_type="invoice", invoice=inv),
+        doc_read=_empty_read("Subtotal before discount: EUR 500.00\nDiscount: -EUR 50.00\nVAT (21%): EUR 94.50\nTOTAL DUE: EUR 544.50"),
+        trusted_suppliers=_trusted(),
+        earlier_documents=[],
+        as_of=date(2026, 12, 26),
+    )
+    by_name = {c.name: c for c in summary.checks}
+    assert by_name["sum_of_lines_equals_subtotal"].status == "PASSED"
+    assert by_name["sum_of_lines_equals_subtotal"].expected == "500.00"
+    assert by_name["vat_per_rate_group"].status == "PASSED"
+    assert by_name["vat_per_rate_group"].expected == "94.50"
+    assert by_name["total_equation"].status == "PASSED"
+    assert not any(f.code == "arithmetic_mismatch" for f in summary.findings)
+
+    # Genuine wrong subtotal (480.00) must still FAIL
+    inv_bad = inv.model_copy(deep=True)
+    inv_bad.subtotal = _vf("480.00")
+    s_bad = run_all_checks(
+        sha256="disc_line_2",
+        extraction=VerifiedExtractionResult(document_type="invoice", invoice=inv_bad),
+        doc_read=_empty_read("Subtotal before discount: EUR 480.00\nDiscount: -EUR 50.00\nVAT (21%): EUR 94.50\nTOTAL DUE: EUR 544.50"),
+        trusted_suppliers=_trusted(),
+        earlier_documents=[],
+        as_of=date(2026, 12, 26),
+    )
+    assert next(c for c in s_bad.checks if c.name == "sum_of_lines_equals_subtotal").status == "FAILED"
+    assert any(f.code == "arithmetic_mismatch" for f in s_bad.findings)

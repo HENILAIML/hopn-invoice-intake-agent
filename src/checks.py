@@ -337,6 +337,7 @@ def _check_arithmetic(
 
     # Line item checks: qty * unit_price = line_total
     line_totals: list[tuple[Decimal, Decimal | None]] = []
+    is_discount_line: list[bool] = []
     all_lines_parseable = bool(inv.line_items)
     for idx, item in enumerate(inv.line_items, start=1):
         q = parse_decimal(item.quantity.value)
@@ -358,6 +359,10 @@ def _check_arithmetic(
         expected_lt = round_money(q * up)
         diff = round_money(lt - expected_lt)
         line_totals.append((lt, vr))
+        is_discount_line.append(
+            lt < Decimal("0")
+            and bool(re.search(r"\bdiscount\b", item.description.value or "", re.IGNORECASE))
+        )
         if abs(diff) <= TOLERANCE:
             summary.checks.append(
                 CheckResult(
@@ -396,16 +401,37 @@ def _check_arithmetic(
     vat_amount = parse_decimal(inv.vat_amount.value)
     total = parse_decimal(inv.total.value)
 
+    # Normalize displayed negative discount (e.g. "Discount: -€50.00") to deduction magnitude.
+    if discount is not None and discount < Decimal("0"):
+        discount = abs(discount)
+
+    # Detect matching negative discount line items so invoice-level discount is never double-counted
+    # when the PDF prints both a "Discount" line item AND "Subtotal before discount" + "Discount".
+    discount_line_mag = round_money(
+        sum((-lt for (lt, _), is_disc in zip(line_totals, is_discount_line) if is_disc), Decimal("0"))
+    )
+    has_matching_discount_line = (
+        discount is not None
+        and discount > Decimal("0")
+        and discount_line_mag > Decimal("0")
+        and abs(discount_line_mag - discount) <= TOLERANCE
+    )
+    gross_line_totals = [
+        pair for pair, is_disc in zip(line_totals, is_discount_line)
+        if not (has_matching_discount_line and is_disc)
+    ]
+
     # Check discount / charges ambiguity
     if inv.discount.value is not None and discount is None:
         summary.checks.append(CheckResult("discount_parse", "NOT_RUN", detail="Discount could not be parsed cleanly."))
     if inv.charges.value is not None and charges is None:
         summary.checks.append(CheckResult("charges_parse", "NOT_RUN", detail="Charges could not be parsed cleanly."))
 
-    # Sum of lines = subtotal
+    # Sum of lines = subtotal (uses gross lines when a matching negative discount line is duplicated in header)
     if inv.line_items and all_lines_parseable and subtotal is not None:
-        expected_sub = round_money(sum((lt for lt, _ in line_totals), Decimal("0")))
+        expected_sub = round_money(sum((lt for lt, _ in gross_line_totals), Decimal("0")))
         diff_sub = round_money(subtotal - expected_sub)
+        sub_note = " (excluding duplicated discount line item)" if has_matching_discount_line else ""
         if abs(diff_sub) <= TOLERANCE:
             summary.checks.append(
                 CheckResult(
@@ -414,7 +440,7 @@ def _check_arithmetic(
                     expected=str(expected_sub),
                     found=str(round_money(subtotal)),
                     difference=str(diff_sub),
-                    detail="Sum of line totals matches subtotal.",
+                    detail=f"Sum of line totals matches subtotal{sub_note}.",
                 )
             )
         else:
@@ -452,10 +478,10 @@ def _check_arithmetic(
         and all_lines_parseable
         and vat_amount is not None
         and discount is not None
-        and all(vr is not None for _, vr in line_totals)
+        and all(vr is not None for _, vr in gross_line_totals)
     ):
         groups: dict[Decimal, Decimal] = {}
-        for lt, vr in line_totals:
+        for lt, vr in gross_line_totals:
             assert vr is not None
             groups[vr] = groups.get(vr, Decimal("0")) + lt
 

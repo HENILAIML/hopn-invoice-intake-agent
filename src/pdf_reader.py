@@ -70,8 +70,64 @@ def _is_white_or_near_white(color: object, threshold: float = 0.92) -> bool:
     return False
 
 
-def _detect_hidden_reasons(trace: dict, page_rect: fitz.Rect) -> tuple[str, ...]:
-    """Identify hidden-text indicators via PyMuPDF texttrace; does not detect opaque overlay shapes."""
+def _collect_dark_fill_rects(page: fitz.Page, max_luminance: float = 0.65) -> list[fitz.Rect]:
+    """Collect filled drawing rectangles dark enough for white text to be visibly readable.
+
+    Used only to suppress white_or_near_white false positives on styled table headers;
+    never hides invisible render mode, tiny font, low opacity, or off-page text.
+    """
+    dark_rects: list[fitz.Rect] = []
+    try:
+        drawings = page.get_drawings()
+    except Exception:
+        return dark_rects
+    for drawing in drawings:
+        fill = drawing.get("fill")
+        rect = drawing.get("rect")
+        if not fill or rect is None:
+            continue
+        opacity = drawing.get("fill_opacity", 1.0)
+        if opacity is not None and float(opacity) < 0.5:
+            continue
+        if len(fill) == 3:
+            r, g, b = (float(v) for v in fill)
+            lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        elif len(fill) == 1:
+            lum = float(fill[0])
+        elif len(fill) == 4:
+            # CMYK approximation
+            c, m, y, k = (float(v) for v in fill)
+            r = (1.0 - c) * (1.0 - k)
+            g = (1.0 - m) * (1.0 - k)
+            b = (1.0 - y) * (1.0 - k)
+            lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        else:
+            continue
+        if lum <= max_luminance:
+            dark_rects.append(fitz.Rect(rect))
+    return dark_rects
+
+
+def _is_on_dark_background(bbox: list[float], dark_rects: list[fitz.Rect], pad: float = 1.5) -> bool:
+    """Return True if a text span's bounding box sits inside a dark filled rectangle."""
+    if not dark_rects or len(bbox) != 4:
+        return False
+    cx = (bbox[0] + bbox[2]) / 2.0
+    cy = (bbox[1] + bbox[3]) / 2.0
+    pt = fitz.Point(cx, cy)
+    for dr in dark_rects:
+        expanded = fitz.Rect(dr.x0 - pad, dr.y0 - pad, dr.x1 + pad, dr.y1 + pad)
+        if expanded.contains(pt):
+            return True
+    return False
+
+
+def _detect_hidden_reasons(
+    trace: dict,
+    page_rect: fitz.Rect,
+    dark_rects: list[fitz.Rect] | None = None,
+) -> tuple[str, ...]:
+    """Identify hidden-text indicators via PyMuPDF texttrace; ignores white text on dark headers."""
     reasons: list[str] = []
     text_type = trace.get("type", 0)
     if text_type == 3:
@@ -82,14 +138,16 @@ def _detect_hidden_reasons(trace: dict, page_rect: fitz.Rect) -> tuple[str, ...]
         reasons.append("transparent_opacity")
 
     color = trace.get("color")
+    bbox = trace.get("bbox")
     if _is_white_or_near_white(color):
-        reasons.append("white_or_near_white")
+        bbox_list = [float(v) for v in bbox] if bbox and len(bbox) == 4 else []
+        if not _is_on_dark_background(bbox_list, dark_rects or []):
+            reasons.append("white_or_near_white")
 
     size = trace.get("size", 10.0)
     if size is not None and float(size) < 4.0:
         reasons.append("tiny_font")
 
-    bbox = trace.get("bbox")
     if bbox and len(bbox) == 4:
         x0, y0, x1, y1 = (float(v) for v in bbox)
         tol = 2.0
@@ -158,6 +216,7 @@ def read_pdf_document(file_path: Path, *, min_visible_chars: int = 20) -> Docume
             page = doc[idx]
             page_num = idx + 1
             rect = page.rect
+            dark_rects = _collect_dark_fill_rects(page)
             visible_spans: list[TextSpan] = []
             hidden_spans: list[TextSpan] = []
 
@@ -168,7 +227,7 @@ def read_pdf_document(file_path: Path, *, min_visible_chars: int = 20) -> Docume
                     continue
                 bbox_raw = trace.get("bbox", (0.0, 0.0, 0.0, 0.0))
                 bbox = [round(float(v), 2) for v in bbox_raw]
-                reasons = _detect_hidden_reasons(trace, rect)
+                reasons = _detect_hidden_reasons(trace, rect, dark_rects=dark_rects)
                 span = TextSpan(
                     text=text,
                     page=page_num,
