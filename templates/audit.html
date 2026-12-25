@@ -4,7 +4,7 @@
 <div class="page-title-row">
   <div>
     <h1 class="page-title">Activity Log</h1>
-    <p class="page-subtitle">Read-only history of every check, approval, override, and action (newest first, UTC)</p>
+    <p class="page-subtitle">Search any document name, supplier, invoice number, user, issue, or status (newest first, UTC)</p>
   </div>
 </div>
 
@@ -13,17 +13,17 @@
   <div class="kpi-card kpi-blue">
     <div class="kpi-label">Total Events</div>
     <div class="kpi-value">{{ audit_stats.total }}</div>
-    <div class="kpi-sub">Append-only audit entries</div>
+    <div class="kpi-sub">Read-only history</div>
   </div>
   <div class="kpi-card kpi-orange">
-    <div class="kpi-label">Human Decisions</div>
-    <div class="kpi-value">{{ audit_stats.decisions }}</div>
-    <div class="kpi-sub">Approvals &amp; overrides</div>
+    <div class="kpi-label">Pending &amp; Issues</div>
+    <div class="kpi-value">{{ audit_stats.pending_issues }}</div>
+    <div class="kpi-sub">Pending, flagged, or overdue items</div>
   </div>
   <div class="kpi-card kpi-red">
-    <div class="kpi-label">Executions &amp; Failures</div>
-    <div class="kpi-value">{{ audit_stats.executed }} / {{ audit_stats.failed }}</div>
-    <div class="kpi-sub">Succeeded / failed runs</div>
+    <div class="kpi-label">Decisions &amp; Saved Files</div>
+    <div class="kpi-value">{{ audit_stats.decisions }} / {{ audit_stats.executed }}</div>
+    <div class="kpi-sub">{% if audit_stats.failed %}{{ audit_stats.failed }} failed{% else %}No failures{% endif %}</div>
   </div>
 </div>
 
@@ -33,6 +33,9 @@
     All <span class="pill-count">{{ audit_stats.total }}</span>
   </a>
   <span class="summary-sep" aria-hidden="true"></span>
+  <a class="pill-tab {% if event_filter == 'issues' %}is-active{% endif %}" href="{{ url_for('audit', event='issues') }}">
+    Pending &amp; Issues <span class="pill-count">{{ audit_stats.pending_issues }}</span>
+  </a>
   <a class="pill-tab {% if event_filter == 'checked' %}is-active{% endif %}" href="{{ url_for('audit', event='checked') }}">
     Checked <span class="pill-count">{{ audit_stats.checked }}</span>
   </a>
@@ -55,7 +58,7 @@
         <circle cx="11" cy="11" r="7"/>
         <path d="m20 20-3.5-3.5"/>
       </svg>
-      <input type="text" placeholder="Search event, user, note..." data-live-search="audit-table" aria-label="Search activity log">
+      <input type="text" placeholder="Search name, supplier, invoice #, user..." data-live-search="audit-table" aria-label="Search activity log">
     </div>
   </div>
 
@@ -67,12 +70,12 @@
       <thead>
         <tr>
           <th>Time</th>
-          <th>Doc</th>
+          <th>Document &amp; Supplier</th>
           <th>Event</th>
           <th>Status Change</th>
           <th>User</th>
           <th>Action</th>
-          <th>Note / Result</th>
+          <th>Details</th>
         </tr>
       </thead>
       <tbody>
@@ -82,11 +85,19 @@
             <span class="activity-time">{{ e.timestamp|short_ts }}</span>
             <span class="doc-file">Event #{{ e.id }}</span>
           </td>
-          <td class="nowrap">
+          <td>
             {% if e.document_id %}
-              <a class="doc-chip" href="{{ url_for('document_detail', doc_id=e.document_id) }}">#{{ e.document_id }} &rarr;</a>
+              <a class="doc-title" href="{{ url_for('document_detail', doc_id=e.document_id) }}">
+                {{ e.doc_filename|short_filename if e.doc_filename else ('Document #' ~ e.document_id) }}
+              </a>
+              <span class="doc-file">
+                {% if e.doc_supplier %}{{ e.doc_supplier }} &middot; {% endif %}
+                {% if e.doc_invoice_number %}{{ e.doc_invoice_number }} &middot; {% endif %}
+                #{{ e.document_id }}
+                {% if e.doc_overdue %} &middot; {{ e.doc_overdue_days }}d overdue{% endif %}
+              </span>
             {% else %}
-              <span class="muted">-</span>
+              <span class="muted">System</span>
             {% endif %}
           </td>
           <td class="nowrap">
@@ -129,6 +140,17 @@
             {% endif %}
           </td>
           <td class="activity-note">
+            <div class="gap-row mb-1">
+              {% if e.doc_total %}
+                <span class="badge badge-muted tabular">{{ (e.doc_currency ~ ' ') if e.doc_currency else '' }}{{ e.doc_total }}</span>
+              {% endif %}
+              {% if e.doc_overdue %}
+                <span class="badge badge-warn">{{ e.doc_overdue_days }}d overdue</span>
+              {% endif %}
+              {% if e.doc_due_date %}
+                <span class="badge badge-muted tabular">Due {{ e.doc_due_date }}</span>
+              {% endif %}
+            </div>
             {% if e.execution_result %}
               <div><strong>Result:</strong> {{ e.execution_result }}</div>
             {% endif %}

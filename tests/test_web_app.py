@@ -229,10 +229,16 @@ def test_list_filters_approve_once_refuse_twice_and_bank_letter_blocked(
     assert "Start Two-Step Verification" in letter_detail
 
     # Ensure zero full IBANs leak in list, detail, audit, or flash messages
-    for url in ("/", f"/documents/{r1['document_id']}", f"/documents/{r2['document_id']}", f"/documents/{r5['document_id']}", "/audit"):
+    for url in ("/", f"/documents/{r1['document_id']}", f"/documents/{r2['document_id']}", f"/documents/{r5['document_id']}", "/audit", "/audit?event=issues"):
         html = client.get(url).get_data(as_text=True)
         for full_iban in (OLD_IBAN, NEW_IBAN, SUP_B_IBAN):
             assert full_iban not in html, f"Full IBAN leaked on {url}"
+
+    # Activity Log shows friendly document names, supplier names, and invoice details for search
+    audit_html = client.get("/audit").get_data(as_text=True)
+    assert "Invoice Supplier A" in audit_html
+    assert "Northstar Components Ltd" in audit_html
+    assert "Pending &amp; Issues" in audit_html
 
 
 def test_iban_preview_redaction_and_hide_unredactable_image_page(seeded_db: Path, tmp_path: Path) -> None:

@@ -1133,6 +1133,7 @@ def create_app(
     def audit():
         """Render the read-only chronological UTC activity log with filters and masked IBANs."""
         event_filter = (request.args.get("event") or "").strip().lower()
+        doc_map = {d["id"]: d for d in list_documents(cfg.db_path)}
         all_entries = []
         for e in get_audit_log(cfg.db_path):
             ev = e["event_type"] or ""
@@ -1146,10 +1147,27 @@ def create_app(
                 group = "failed"
             else:
                 group = "other"
+
+            doc_info = doc_map.get(e.get("document_id"))
+            new_st = e.get("new_status") or ""
+            is_pending_or_issue = new_st in ("PENDING_APPROVAL", "FLAGGED", "NEEDS_CLARIFICATION") or bool(
+                doc_info and doc_info.get("overdue")
+            )
             all_entries.append(
                 {
                     **e,
                     "group": group,
+                    "is_pending_or_issue": is_pending_or_issue,
+                    "doc_filename": doc_info["filename"] if doc_info else None,
+                    "doc_supplier": doc_info["supplier_name"] if doc_info else None,
+                    "doc_invoice_number": doc_info["invoice_number"] if doc_info else None,
+                    "doc_type": doc_info["document_type"] if doc_info else None,
+                    "doc_total": doc_info["total"] if doc_info else None,
+                    "doc_currency": doc_info["currency"] if doc_info else None,
+                    "doc_issue_date": doc_info["invoice_date_iso"] if doc_info else None,
+                    "doc_due_date": doc_info["due_date_iso"] if doc_info else None,
+                    "doc_overdue": bool(doc_info.get("overdue")) if doc_info else False,
+                    "doc_overdue_days": doc_info.get("overdue_days", 0) if doc_info else 0,
                     "reason": mask_ibans_in_text(str(e["reason"] or "")),
                     "override_reason": mask_ibans_in_text(str(e["override_reason"] or "")),
                     "execution_result": mask_ibans_in_text(str(e["execution_result"] or "")),
@@ -1158,12 +1176,18 @@ def create_app(
 
         audit_stats = {
             "total": len(all_entries),
+            "pending_issues": sum(1 for x in all_entries if x["is_pending_or_issue"]),
             "checked": sum(1 for x in all_entries if x["group"] == "checked"),
             "decisions": sum(1 for x in all_entries if x["group"] == "decisions"),
             "executed": sum(1 for x in all_entries if x["group"] == "executed"),
             "failed": sum(1 for x in all_entries if x["group"] == "failed"),
         }
-        filtered = [x for x in all_entries if not event_filter or x["group"] == event_filter]
+        if event_filter == "issues":
+            filtered = [x for x in all_entries if x["is_pending_or_issue"]]
+        elif event_filter:
+            filtered = [x for x in all_entries if x["group"] == event_filter]
+        else:
+            filtered = list(all_entries)
         # Show newest activity first for easier human scanning.
         filtered.reverse()
         return render_template(
