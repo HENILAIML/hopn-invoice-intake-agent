@@ -191,6 +191,11 @@
 
 <div class="card table-scroll">
   <h2>Deterministic Checks</h2>
+  <div class="check-summary-strip">
+    <span class="badge badge-ok">{{ check_counts.passed }} Passed</span>
+    {% if check_counts.failed %}<span class="badge badge-bad">{{ check_counts.failed }} Failed</span>{% endif %}
+    {% if check_counts.not_run %}<span class="badge badge-muted">{{ check_counts.not_run }} Not Run</span>{% endif %}
+  </div>
   <table>
     <thead><tr><th>Check</th><th>Status</th><th>Expected</th><th>Found</th><th>Diff</th><th>Detail</th></tr></thead>
     <tbody>

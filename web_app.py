@@ -627,11 +627,18 @@ def create_app(
         sup_name, verified_iban, iban_field_label = _extract_verified_iban_from_doc(doc)
         has_iban_change_flow = bool(verified_iban and sup_name)
 
+        check_counts = {
+            "passed": sum(1 for c in masked_checks if c.get("status") == "PASSED"),
+            "failed": sum(1 for c in masked_checks if c.get("status") == "FAILED"),
+            "not_run": sum(1 for c in masked_checks if c.get("status") not in ("PASSED", "FAILED")),
+        }
+
         return render_template(
             "detail.html",
             doc=doc,
             fields=fields,
             checks=masked_checks,
+            check_counts=check_counts,
             findings=masked_findings,
             corrections=masked_corrections,
             override_options=override_options,
@@ -953,23 +960,38 @@ def create_app(
         max_spend = max((r["spend_total"] for r in monthly_rows), default=Decimal("0.00"))
         for r in monthly_rows:
             r["bar_pct"] = int((r["spend_total"] / max_spend * 100)) if max_spend > 0 else 0
+            r["approved_bar_pct"] = int((r["approved_spend"] / max_spend * 100)) if max_spend > 0 else 0
             r["spend_str"] = f"{r['spend_total']:.2f}"
             r["approved_spend_str"] = f"{r['approved_spend']:.2f}"
 
-        # Status breakdown for the active month filter (or all months)
+        # Status breakdown + exact SVG donut segments (r=42 -> circumference ~263.89)
         status_order = [
-            ("PENDING_APPROVAL", "Pending", "tone-emerald"),
-            ("APPROVED", "Approved / Paid", "tone-forest"),
-            ("FLAGGED", "Flagged", "tone-rust"),
-            ("NEEDS_CLARIFICATION", "Needs Info", "tone-amber"),
-            ("REJECTED", "Rejected", "tone-stone"),
+            ("PENDING_APPROVAL", "Pending", "tone-emerald", "#2d7a53"),
+            ("APPROVED", "Approved / Paid", "tone-forest", "#0f5132"),
+            ("FLAGGED", "Flagged", "tone-rust", "#9a3412"),
+            ("NEEDS_CLARIFICATION", "Needs Info", "tone-amber", "#b45309"),
+            ("REJECTED", "Rejected", "tone-stone", "#78716c"),
         ]
         total_active = len(active_docs)
+        circumference = 263.89
+        offset_acc = 0.0
         status_bars = []
-        for code, lbl, tone in status_order:
+        donut_segments = []
+        for code, lbl, tone, color in status_order:
             cnt = sum(1 for d in active_docs if d.get("status") == code)
             pct = round((cnt / total_active) * 100) if total_active else 0
-            status_bars.append({"code": code, "label": lbl, "count": cnt, "pct": pct, "tone": tone})
+            status_bars.append({"code": code, "label": lbl, "count": cnt, "pct": pct, "tone": tone, "color": color})
+            if cnt > 0 and total_active > 0:
+                seg_len = (cnt / total_active) * circumference
+                donut_segments.append({
+                    "label": lbl,
+                    "count": cnt,
+                    "pct": pct,
+                    "color": color,
+                    "dasharray": f"{seg_len:.2f} {circumference:.2f}",
+                    "dashoffset": f"{-offset_acc:.2f}",
+                })
+                offset_acc += seg_len
 
         # Top suppliers spend aggregation
         sup_map: dict[str, dict[str, Any]] = {}
@@ -986,13 +1008,18 @@ def create_app(
                 sb["flagged"] += 1
         sup_rows = sorted(sup_map.values(), key=lambda x: (x["spend"], x["count"]), reverse=True)
         max_sup = max((s["spend"] for s in sup_rows), default=Decimal("0.00"))
-        for s in sup_rows:
+        total_spend_all = sum((s["spend"] for s in sup_rows), Decimal("0.00"))
+        for idx, s in enumerate(sup_rows, start=1):
+            s["rank"] = idx
             s["bar_pct"] = int((s["spend"] / max_sup * 100)) if max_sup > 0 else 0
+            s["share_pct"] = round(float(s["spend"] / total_spend_all * 100)) if total_spend_all > 0 else 0
             s["spend_str"] = f"{s['spend']:.2f}"
 
         total_spend = sum((_parse_money(d.get("total")) for d in active_docs if d.get("document_type") == "invoice"), Decimal("0.00"))
         approved_spend = sum((_parse_money(d.get("total")) for d in active_docs if d.get("status") == "APPROVED"), Decimal("0.00"))
         pending_spend = sum((_parse_money(d.get("total")) for d in active_docs if d.get("status") == "PENDING_APPROVAL"), Decimal("0.00"))
+        ready_count = sum(1 for d in active_docs if d.get("status") in ("PENDING_APPROVAL", "APPROVED"))
+        ready_pct = round((ready_count / total_active) * 100) if total_active else 0
         attention_count = sum(1 for d in active_docs if d.get("status") in ("FLAGGED", "NEEDS_CLARIFICATION") or d.get("overdue"))
         currency_label = next(iter(currencies)) if len(currencies) == 1 else ("Mixed" if currencies else "")
 
@@ -1002,12 +1029,15 @@ def create_app(
             "selected_month": selected_month,
             "monthly_rows": monthly_rows,
             "status_bars": status_bars,
+            "donut_segments": donut_segments,
             "supplier_rows": sup_rows,
             "kpis": {
                 "doc_count": total_active,
                 "total_spend": f"{total_spend:.2f}",
                 "approved_spend": f"{approved_spend:.2f}",
                 "pending_spend": f"{pending_spend:.2f}",
+                "ready_count": ready_count,
+                "ready_pct": ready_pct,
                 "attention_count": attention_count,
                 "currency": currency_label,
                 "mixed_currency": len(currencies) > 1,

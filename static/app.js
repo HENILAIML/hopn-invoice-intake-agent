@@ -112,7 +112,29 @@ document.addEventListener("DOMContentLoaded", () => {
     if (ev.key === "Escape") closeAllDropdowns();
   });
 
-  // 4. Subtle loading state on upload form submission to prevent double-clicks
+  // 4. Instant client-side search filter on the Documents table (no SQL writes, no network)
+  document.querySelectorAll("[data-live-search]").forEach((input) => {
+    const tableId = input.getAttribute("data-live-search");
+    const table = tableId ? document.getElementById(tableId) : null;
+    if (!table) return;
+    const rows = Array.from(table.querySelectorAll("tbody tr"));
+    const emptyEl = document.getElementById("search-empty");
+    const countEl = document.getElementById("docs-count");
+
+    input.addEventListener("input", () => {
+      const q = input.value.trim().toLowerCase();
+      let shown = 0;
+      rows.forEach((row) => {
+        const match = !q || (row.textContent || "").toLowerCase().includes(q);
+        row.style.display = match ? "" : "none";
+        if (match) shown += 1;
+      });
+      if (countEl) countEl.textContent = `(${shown})`;
+      if (emptyEl) emptyEl.hidden = shown > 0 || rows.length === 0;
+    });
+  });
+
+  // 5. Subtle loading state on upload form submission to prevent double-clicks
   document.querySelectorAll("form[data-loading-text]").forEach((form) => {
     form.addEventListener("submit", () => {
       const btn = form.querySelector("button[type='submit']");

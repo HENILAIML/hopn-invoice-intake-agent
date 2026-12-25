@@ -53,8 +53,15 @@
 
 <div class="card card-flush">
   <div class="card-header">
-    <h2>List <span class="muted">({{ docs|length }})</span></h2>
+    <h2>List <span id="docs-count" class="muted">({{ docs|length }})</span></h2>
     <div class="toolbar-actions">
+      <div class="search-box">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="11" cy="11" r="7"/>
+          <path d="m20 20-3.5-3.5"/>
+        </svg>
+        <input type="text" placeholder="Search document, supplier..." data-live-search="docs-table" aria-label="Search documents">
+      </div>
       <button
         class="btn btn-sm {% if has_active_filters %}is-active{% endif %}"
         type="button"
@@ -71,6 +78,7 @@
       {% if has_active_filters %}
       <a class="btn btn-sm" href="{{ url_for('index') }}">Reset</a>
       {% endif %}
+      <a class="btn btn-sm" href="{{ url_for('reports') }}">Reports &rarr;</a>
     </div>
   </div>
 
@@ -179,7 +187,7 @@
         No documents here. <a href="{{ url_for('index') }}">Show all</a>
       </p>
     {% else %}
-    <table>
+    <table id="docs-table">
       <thead>
         <tr>
           <th>Document</th>
@@ -250,6 +258,9 @@
         {% endfor %}
       </tbody>
     </table>
+    <p id="search-empty" class="muted" hidden style="padding: 1.5rem; text-align: center; margin: 0;">
+      No matching rows found for your search.
+    </p>
     {% endif %}
   </div>
 </div>
