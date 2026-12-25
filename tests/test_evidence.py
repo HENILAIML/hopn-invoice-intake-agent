@@ -117,4 +117,8 @@ def test_ambiguous_date_and_number_flagged() -> None:
     assert is_ambiguous_number("1210.00") is False
     assert is_ambiguous_number("1.250,00") is False
     assert is_ambiguous_number("1,250.00") is False
+    assert is_ambiguous_number("1 250,00") is False
+    assert is_ambiguous_number("1 250.00") is False
+    assert is_ambiguous_number("1\u00a0250,00") is False
+    assert is_ambiguous_number("1\u00a0250.00") is False
     assert is_ambiguous_number("262,50") is False

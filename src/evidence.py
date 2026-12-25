@@ -54,7 +54,8 @@ def is_ambiguous_date(value: str) -> bool:
 
 def is_ambiguous_number(value: str) -> bool:
     """Detect values like '1.210' or '1,210' that could mean thousands or 3 decimals."""
-    cleaned = re.sub(r"[^\d.,\-]", "", value.strip())
+    # Remove Unicode spaces when checking thousands-grouped numbers like '1 250,00' or '1\u00a0250.00'
+    cleaned = re.sub(r"[^\d.,\-]", "", re.sub(r"[ \u00a0\u202f\u2009]+", "", value.strip()))
     return bool(_AMBIGUOUS_NUM_RE.fullmatch(cleaned))
 
 

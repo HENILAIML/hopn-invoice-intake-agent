@@ -389,6 +389,60 @@ def test_dutch_comma_decimal_invoice_passes_checks() -> None:
     assert prop.proposed_action == "APPROVE_FOR_PAYMENT"
 
 
+def test_space_and_nbsp_thousands_separators_parse_as_1250() -> None:
+    from decimal import Decimal
+    from src.checks import parse_decimal
+
+    for raw in ("1 250,00", "1 250.00", "1\u00a0250,00", "1\u00a0250.00", "1\u202f250,00", "1.250,00", "1,250.00"):
+        assert parse_decimal(raw) == Decimal("1250.00"), f"Failed on {raw!r}"
+    assert parse_decimal("1.210") is None
+    assert parse_decimal("1,210") is None
+
+
+def test_bare_1210_dot_and_comma_without_clues_need_clarification() -> None:
+    from src.evidence import verify_extraction
+    from src.pdf_reader import PageReadResult
+    from src.proposer import propose_action
+    from src.schemas import ModelExtractedField, ModelExtractionResult, ModelInvoiceFields
+
+    for bare in ("1.210", "1,210"):
+        text = (
+            "INVOICE\nSupplier: Northstar Components Ltd\nInvoice Number: BARE-1\n"
+            "Invoice Date: 2026-12-10\nDue Date: 2027-01-10\nCurrency: EUR\n"
+            f"IBAN: DE97999900001111222233\nSubtotal: EUR {bare}\nVAT: EUR 0\nTotal: EUR {bare}"
+        )
+        dr = DocumentReadResult([PageReadResult(1, text)], f"--- PAGE 1 ---\n{text}", [], False)
+        mr = ModelExtractionResult(
+            document_type="invoice",
+            invoice=ModelInvoiceFields(
+                supplier_name=ModelExtractedField(value="Northstar Components Ltd", evidence="Supplier: Northstar Components Ltd", page=1),
+                invoice_number=ModelExtractedField(value="BARE-1", evidence="Invoice Number: BARE-1", page=1),
+                invoice_date=ModelExtractedField(value="2026-12-10", evidence="Invoice Date: 2026-12-10", page=1),
+                due_date=ModelExtractedField(value="2027-01-10", evidence="Due Date: 2027-01-10", page=1),
+                currency=ModelExtractedField(value="EUR", evidence="Currency: EUR", page=1),
+                subtotal=ModelExtractedField(value=bare, evidence=f"Subtotal: EUR {bare}", page=1),
+                vat_amount=ModelExtractedField(value="0", evidence="VAT: EUR 0", page=1),
+                total=ModelExtractedField(value=bare, evidence=f"Total: EUR {bare}", page=1),
+                iban=ModelExtractedField(value="DE97999900001111222233", evidence="IBAN: DE97999900001111222233", page=1),
+            ),
+        )
+        verified = verify_extraction(mr, dr)
+        assert verified.invoice is not None
+        assert verified.invoice.subtotal.uncertain is True
+        assert verified.invoice.total.uncertain is True
+        summary = run_all_checks(
+            sha256="bare",
+            extraction=verified,
+            doc_read=dr,
+            trusted_suppliers=_trusted(),
+            earlier_documents=[],
+            as_of=date(2026, 12, 26),
+        )
+        prop = propose_action(verified, summary)
+        assert prop.status == "NEEDS_CLARIFICATION", f"bare {bare!r} got {prop.status} ({[f.code for f in summary.findings]})"
+        assert prop.proposed_action == "ASK_SUPPLIER"
+
+
 def test_discount_vat_post_discount_n04_valid_and_invalid() -> None:
     from src.proposer import propose_action
 

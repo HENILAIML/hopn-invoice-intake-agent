@@ -145,6 +145,9 @@ def parse_decimal(raw: str | None) -> Decimal | None:
     # Strip trailing % or whitespace or common currency codes
     s = re.sub(r"^[A-Z]{3}\s+", "", s)
     s = s.replace("%", "").replace("€", "").replace("$", "").replace("£", "").strip()
+    # Normalize Unicode thousands spaces (space, NBSP, narrow NBSP, thin space)
+    if re.fullmatch(r"-?\d{1,3}(?:[ \u00a0\u202f\u2009]\d{3})+(?:[.,]\d{1,2})?", s):
+        s = re.sub(r"[ \u00a0\u202f\u2009]", "", s)
     # Reject ambiguous single-separator 3-digit grouping like 1.210 or 1,210
     if re.fullmatch(r"-?\d{1,3}[.,]\d{3}", s):
         return None
