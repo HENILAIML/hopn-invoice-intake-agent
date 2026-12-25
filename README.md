@@ -105,6 +105,26 @@ Sample PDFs are already committed under `documents/samples/`. To regenerate them
 python scripts/generate_samples.py
 ```
 
+### 7. Run with Docker (optional)
+
+*(Added at explicit user request; the original assessment prompt listed Docker under "Do not build".)*
+
+```bash
+docker build -t hopn-intake .
+# Run unit tests (no API key required)
+docker run --rm hopn-intake pytest -v
+# Run REPLAY evaluation (requires genuine recordings in evaluation/recordings/)
+docker run --rm hopn-intake python evaluation/evaluate.py --replay
+# Run LIVE evaluation with your .env (never baked into the image)
+docker run --rm --env-file .env hopn-intake python evaluation/evaluate.py --record
+# Interactive CLI with persistent local SQLite/outbox/hold_list volumes
+docker run --rm --env-file .env \
+  -v "${PWD}/data:/app/data" \
+  -v "${PWD}/outbox:/app/outbox" \
+  -v "${PWD}/hold_list:/app/hold_list" \
+  hopn-intake python cli.py list
+```
+
 ---
 
 ## Optional MongoDB Data Collection (Section 4a)

@@ -37,3 +37,6 @@ Architectural assumptions and design decisions made during implementation.
 
 12. **Model name configurability**:
     `.env.example` preserves `GEMINI_MODEL=gemini-3.8-flash` from the prompt verbatim. Because model availability depends on the user's Gemini API account and release catalog, users must verify model availability with their key (and can swap to e.g. `gemini-3.5-flash-lite` or another available Flash model via `.env`).
+
+13. **Docker added at explicit user request (`Dockerfile`, `.dockerignore`)**:
+    The original assessment prompt listed Docker under "Do not build", but the user explicitly requested adding Docker on 2026-12-25. The container uses `python:3.12-slim`, runs as non-root `appuser`, excludes `.env` and local DB/outbox files via `.dockerignore`, and defaults to `python cli.py --help` so no unintended live API call happens on startup.

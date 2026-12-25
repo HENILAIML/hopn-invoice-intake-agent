@@ -15,6 +15,7 @@ Working memory for the HOPn Document Intake Agent assessment.
 - [x] Verified `python evaluation/evaluate.py --replay` fails honestly when recordings are missing (`REPLAY_EXIT=1`).
 - [x] Ran `pytest -v`: **31 passed, 6 skipped in 3.37s** (6 skipped strictly because `python-stdnum` is not yet installed).
 - [x] Wrote `README.md`, `WALKTHROUGH.md`, `DECISIONS.md`, `AI_USAGE.md`, `docs/DESIGN_NOTE_DRAFT.md`, `docs/VIDEO_SCRIPT.md`.
+- [x] Added `Dockerfile` and `.dockerignore` at explicit user request (overriding Section 2's "Do not build: Docker"; `docker build` **not run** because `docker` CLI is not installed on this machine).
 
 ## Next (User Input Needed)
 - [ ] Install `python-stdnum` (`pip install python-stdnum`) and confirm exact pinned version in `requirements.txt`.

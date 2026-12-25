@@ -1,0 +1,31 @@
+# Secrets - NEVER bake into Docker images
+.env
+*.env
+!.env.example
+
+# Git & editor
+.git
+.gitignore
+.vscode
+.idea
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# Local runtime state & databases
+*.db
+*.sqlite
+*.sqlite3
+data/*.db
+outbox/
+hold_list/
+
+# OS files
+.DS_Store
+Thumbs.db
