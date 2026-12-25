@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}HOPn Document Intake{% endblock %}</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='11') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v='12') }}">
 </head>
 <body>
   <div class="topbar-accent" aria-hidden="true"></div>
@@ -34,7 +34,13 @@
   <main class="container">
     {% with messages = get_flashed_messages(with_categories=true) %}
       {% for category, message in messages %}
-        <div class="flash flash-{{ 'error' if category == 'error' else ('success' if category == 'success' else 'info') }}" role="status">{{ message }}</div>
+        <div class="flash flash-{{ 'error' if category == 'error' else ('success' if category == 'success' else 'info') }}" role="status">
+          <div class="flash-body">
+            <span class="flash-title">{{ 'Action needed' if category == 'error' else ('Done' if category == 'success' else 'Note') }}</span>
+            <span class="flash-msg">{{ message }}</span>
+          </div>
+          <span class="flash-dismiss" aria-hidden="true">&times;</span>
+        </div>
       {% endfor %}
     {% endwith %}
 

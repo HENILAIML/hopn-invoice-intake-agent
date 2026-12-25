@@ -286,20 +286,35 @@ code {
 
 /* ---------- Flash Banners ---------- */
 .flash {
-  padding: 0.84rem 1.1rem;
-  border-radius: var(--radius-sm);
-  margin-bottom: 1rem;
-  border: 1px solid transparent;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 1rem;
+  padding: 0.95rem 1.2rem;
+  border-radius: var(--radius-md);
+  margin-bottom: 1.15rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--blue);
+  box-shadow: var(--shadow-md);
   font-size: 0.92rem;
-  font-weight: 600;
+  line-height: 1.5;
   cursor: pointer;
-  animation: fadeSlideUp 300ms var(--ease-spring) both;
+  animation: fadeSlideUp 280ms var(--ease-spring) both;
   transition: opacity 240ms ease, transform 240ms ease;
 }
+.flash-body { display: flex; flex-direction: column; gap: 0.16rem; }
+.flash-title { font-size: 0.78rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.06em; }
+.flash-msg { color: var(--ink-soft); font-weight: 500; }
+.flash-dismiss { color: var(--ink-faint); font-size: 1.25rem; line-height: 1; padding: 0 0.2rem; }
+.flash:hover .flash-dismiss { color: var(--ink); }
 .flash.is-dismissed { opacity: 0; transform: translateY(-6px); }
-.flash-error { background: var(--red-soft); color: var(--red); border-color: var(--red-tint); }
-.flash-success { background: var(--blue-soft); color: var(--blue-hover); border-color: var(--blue-tint); }
-.flash-info { background: var(--orange-soft); color: var(--orange); border-color: var(--orange-tint); }
+.flash-error { border-left-color: var(--red); background: #fff9f9; }
+.flash-error .flash-title { color: var(--red); }
+.flash-success { border-left-color: var(--blue); background: #f8fbff; }
+.flash-success .flash-title { color: var(--blue); }
+.flash-info { border-left-color: var(--orange); background: #fffcf7; }
+.flash-info .flash-title { color: var(--orange); }
 
 /* ---------- Login Page ---------- */
 .login-shell {

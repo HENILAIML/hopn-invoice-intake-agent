@@ -342,9 +342,63 @@ def _render_redacted_pdf_bytes(pdf_path: Path, *, known_ibans: list[str]) -> byt
         doc.close()
 
 
+def _friendly_error_message(msg: str) -> str:
+    """Translate technical backend error strings into clear, plain-English UI messages.
+
+    Called AFTER secret and IBAN redaction so sensitive values can never appear.
+    """
+    low = msg.lower()
+    if "approve_for_payment is allowed only in pending_approval" in low:
+        return (
+            "This bill cannot be paid yet because it still has open issues (only bills marked Pending / PENDING_APPROVAL can be approved to pay). "
+            "Please fix or resolve every issue listed under Issues Found, then try again."
+        )
+    if "never be approved for payment" in low:
+        return "This is a bank-change letter, not a bill — it can never be approved for payment."
+    if "locked for payment safety" in low:
+        return (
+            "This bill is already approved and locked for payment safety. "
+            "Open 'Reopen to edit or change decision' above if you need to change it."
+        )
+    if "already decided" in low:
+        return "This document is already decided. Use 'Reopen to edit or change decision' if you want to make a change."
+    if "already the proposed action" in low:
+        return "That is already the suggested choice — just click the main button above instead."
+    if "differs from the trusted supplier iban" in low or "cannot be resolved by a note alone" in low:
+        return (
+            "This bank account does not match what we have saved for this supplier. "
+            "A written note alone cannot approve it — please complete the two-step phone & OTP check, then click Recheck."
+        )
+    if "confirmed duplicate" in low:
+        return (
+            "This bill looks like a duplicate we already received. "
+            "Reject it unless you write a clear reason explaining why it is a different bill."
+        )
+    if "unresolved finding" in low:
+        return "Some issues are still open on this bill. Please fix or resolve every issue first before approving payment."
+    if "already exists" in low and "supplier" in low:
+        return "This supplier already exists on your trusted list. To change their bank account, use the two-step OTP check."
+    if "identical to the current trusted iban" in low:
+        return "That bank account is identical to the current trusted IBAN — no update is needed."
+    if "invalid iban" in low:
+        return "Invalid IBAN: please double-check the bank account letters and digits (example test format: DE97 9999 0000 1111 2222 33)."
+    if "demo otp mode is off" in low:
+        return "Demo OTP mode is OFF by default (no SMS is sent). Set DEMO_OTP_MODE=true in your environment to test verification codes locally."
+    if "locked" in low and "otp" in low or "too many wrong" in low or "status is locked" in low:
+        return "Too many wrong codes — this check is LOCKED for safety. Please request a new code."
+    if "expired" in low:
+        return "This confirmation code has expired. Please request a new code and try again."
+    if "is required and cannot be empty" in low:
+        return "Please fill in the required note or reason before saving."
+    if "no recording found" in low or "missing recording" in low:
+        return "Offline replay mode has no saved response for this new PDF. Set GEMINI_API_KEY in .env and restart to scan new PDFs live."
+    return msg
+
+
 def _safe_error_text(exc: Exception, settings: Settings) -> str:
-    """Redact both secrets and full IBANs from any error shown in the browser."""
-    return mask_ibans_in_text(redact_secrets(str(exc), settings))
+    """Redact secrets and full IBANs, then convert technical messages to plain English."""
+    redacted = mask_ibans_in_text(redact_secrets(str(exc), settings))
+    return _friendly_error_message(redacted)
 
 
 def create_app(
@@ -892,7 +946,7 @@ def create_app(
             )
             flash(mask_ibans_in_text(f"Approved: {res['action']} ({res['new_status']}). {res['execution']['result']}"), "success")
         except (ApprovalError, ExecutionRefusedError, ExecutionFailedError) as exc:
-            flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+            flash(_safe_error_text(exc, cfg), "error")
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/override", methods=["POST"])
@@ -913,7 +967,7 @@ def create_app(
             )
             flash(mask_ibans_in_text(f"Overrode to {res['action']} ({res['new_status']}). {res['execution']['result']}"), "success")
         except (ApprovalError, ExecutionRefusedError, ExecutionFailedError) as exc:
-            flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+            flash(_safe_error_text(exc, cfg), "error")
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/findings/<int:finding_id>/resolve", methods=["POST"])
@@ -925,7 +979,7 @@ def create_app(
             res = resolve_finding(cfg.db_path, doc_id, finding_id, user=session["user"], note=note)
             flash(f"Finding resolved. Remaining open: {res['remaining_unresolved']}. Status: {res['new_status']}.", "success")
         except ApprovalError as exc:
-            flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+            flash(_safe_error_text(exc, cfg), "error")
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/correct", methods=["POST"])
@@ -951,7 +1005,7 @@ def create_app(
                 "success",
             )
         except ApprovalError as exc:
-            flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+            flash(_safe_error_text(exc, cfg), "error")
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/reopen", methods=["POST"])
@@ -974,7 +1028,7 @@ def create_app(
                 "success",
             )
         except ApprovalError as exc:
-            flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+            flash(_safe_error_text(exc, cfg), "error")
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/recheck", methods=["POST"])
@@ -985,7 +1039,7 @@ def create_app(
             res = recheck_document(cfg.db_path, doc_id, user=session["user"])
             flash(f"Rechecked: {res['old_status']} -> {res['new_status']} ({res['new_proposed_action']}).", "success")
         except ApprovalError as exc:
-            flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+            flash(_safe_error_text(exc, cfg), "error")
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/add-supplier", methods=["POST"])
@@ -1017,7 +1071,7 @@ def create_app(
                 msg += f" Rechecked: {rch['new_status']} ({rch['new_proposed_action']})."
             flash(mask_ibans_in_text(msg), "success")
         except ApprovalError as exc:
-            flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+            flash(_safe_error_text(exc, cfg), "error")
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/retry-exec", methods=["POST"])
@@ -1028,7 +1082,7 @@ def create_app(
             res = retry_execution(cfg.db_path, doc_id, outbox_dir=cfg.outbox_dir, hold_dir=cfg.hold_dir)
             flash(mask_ibans_in_text(f"Execution retried: {res['result']}"), "success")
         except (ExecutionRefusedError, ExecutionFailedError) as exc:
-            flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+            flash(_safe_error_text(exc, cfg), "error")
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/iban-change", methods=["GET", "POST"])
@@ -1084,7 +1138,7 @@ def create_app(
                     flash("OTP challenge created (Demo only, no SMS is sent).", "info")
                     return redirect(url_for("iban_change", doc_id=doc_id, challenge_id=ch["challenge_id"]))
                 except IbanVerificationError as exc:
-                    flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+                    flash(_safe_error_text(exc, cfg), "error")
                     return redirect(url_for("iban_change", doc_id=doc_id))
 
             if step == "verify":
@@ -1108,7 +1162,7 @@ def create_app(
                     )
                     return redirect(url_for("document_detail", doc_id=doc_id))
                 except IbanVerificationError as exc:
-                    flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+                    flash(_safe_error_text(exc, cfg), "error")
                     return redirect(url_for("iban_change", doc_id=doc_id, challenge_id=challenge_id))
 
         return render_template(
