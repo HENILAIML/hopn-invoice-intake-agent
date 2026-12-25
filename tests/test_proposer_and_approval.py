@@ -110,6 +110,12 @@ def test_approval_rules_double_approval_and_override(
     doc4_after = get_document(seeded_db, r4["document_id"])
     assert doc4_after is not None and doc4_after["status"] == "PENDING_APPROVAL"
 
+    # Override with same-as-proposed action must be refused
+    with pytest.raises(ApprovalError, match="Use approve instead of override"):
+        override_document(
+            seeded_db, r4["document_id"], action="ASK_SUPPLIER", user="Alice", reason="same action", outbox_dir=outbox, hold_dir=hold
+        )
+
     # Override requires non-empty written reason
     with pytest.raises(ApprovalError, match="reason"):
         override_document(seeded_db, r4["document_id"], action="REJECT", user="Alice", reason="   ", outbox_dir=outbox, hold_dir=hold)

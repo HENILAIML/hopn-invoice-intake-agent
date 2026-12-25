@@ -122,6 +122,10 @@ def _apply_decision(
 
         if decision_type == "APPROVE_PROPOSED" and action != doc["proposed_action"]:
             raise ApprovalError("Approved action must match proposed action unless using override.")
+        if decision_type == "OVERRIDE" and action == doc["proposed_action"]:
+            raise ApprovalError(
+                f"Override refused: {action} is already the proposed action. Use approve instead of override."
+            )
 
         # Supplier letters can NEVER be approved for payment.
         if action == "APPROVE_FOR_PAYMENT" and doc["document_type"] == "supplier_letter":
