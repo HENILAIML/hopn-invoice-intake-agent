@@ -752,6 +752,20 @@ tbody tr:last-child td { border-bottom: none; }
 .flex-grow-sm { flex: 1; min-width: 180px; }
 .flex-grow-md { flex: 1; min-width: 220px; }
 .input-note-wide { min-width: 240px; }
+.flex-between { justify-content: space-between; }
+.code-preview {
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.85rem 1rem;
+  margin: 0;
+  font-family: "SFMono-Regular", Consolas, monospace;
+  font-size: 0.8rem;
+  line-height: 1.5;
+  overflow-x: auto;
+  max-height: 260px;
+  color: var(--ink-soft);
+}
 .gap-row { display: flex; gap: 0.55rem; flex-wrap: wrap; align-items: center; }
 
 @media (prefers-reduced-motion: reduce) {

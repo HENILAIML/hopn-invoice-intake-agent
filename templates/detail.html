@@ -164,6 +164,20 @@
     </div>
     {% endif %}
 
+    <!-- Sent Output / Action File (shown after approval/action generates a local file) -->
+    {% if output_filename %}
+    <div class="card">
+      <div class="gap-row flex-between mb-1">
+        <h2 class="mb-0">Sent Output File</h2>
+        <a class="btn btn-primary btn-sm" href="{{ url_for('document_output_file', doc_id=doc.id) }}">Download JSON</a>
+      </div>
+      <p class="muted mb-1">
+        Saved locally as <span class="mono">{{ output_filename }}</span> (mock only — nothing leaves this computer; bank account masked).
+      </p>
+      <pre class="code-preview">{{ output_preview }}</pre>
+    </div>
+    {% endif %}
+
     <!-- Issues Found -->
     <div class="card">
       <h2>Issues Found <span class="muted">({{ findings|length }})</span></h2>
@@ -247,14 +261,16 @@
       <p class="muted mb-1">Bank account numbers are permanently blacked out in this preview for safety.</p>
       <img class="preview-img" alt="Redacted PDF page preview"
            src="{{ url_for('document_preview', doc_id=doc.id, page_num=preview_page, field=selected_field) }}">
-      {% if doc.page_count and doc.page_count > 1 %}
       <div class="gap-row mt-1">
-        {% for p in range(1, doc.page_count + 1) %}
-          <a class="btn btn-sm {% if p == preview_page %}btn-primary{% endif %}"
-             href="{{ url_for('document_detail', doc_id=doc.id, page=p, highlight=selected_field) }}">Page {{ p }}</a>
-        {% endfor %}
+        <a class="btn btn-sm" href="{{ url_for('document_redacted_pdf', doc_id=doc.id) }}" target="_blank" rel="noopener">Open Redacted PDF</a>
+        <a class="btn btn-sm" href="{{ url_for('document_redacted_pdf', doc_id=doc.id, download=1) }}">Download Redacted PDF</a>
+        {% if doc.page_count and doc.page_count > 1 %}
+          {% for p in range(1, doc.page_count + 1) %}
+            <a class="btn btn-sm {% if p == preview_page %}btn-primary{% endif %}"
+               href="{{ url_for('document_detail', doc_id=doc.id, page=p, highlight=selected_field) }}">Page {{ p }}</a>
+          {% endfor %}
+        {% endif %}
       </div>
-      {% endif %}
     </div>
 
     <div class="card card-flush">

@@ -288,6 +288,58 @@ def _render_redacted_preview_png(
         doc.close()
 
 
+def _render_redacted_pdf_bytes(pdf_path: Path, *, known_ibans: list[str]) -> bytes:
+    """Return a memory-redacted copy of the entire PDF with all IBAN text permanently removed.
+
+    Fails closed (raises ValueError) if any page has embedded raster images or any IBAN-shaped
+    text survives redaction. Never modifies the source PDF on disk.
+    """
+    if not pdf_path.exists():
+        raise ValueError("Source PDF file is not available.")
+
+    doc = fitz.open(str(pdf_path))
+    try:
+        if doc.needs_pass or doc.page_count < 1:
+            raise ValueError("Requested PDF cannot be redacted for download.")
+        for page in doc:
+            if page.get_images():
+                raise ValueError("PDF download blocked: page contains embedded images that cannot be reliably redacted.")
+            page_text = page.get_text("text") or ""
+            targets: set[str] = set()
+            for raw in known_ibans:
+                norm = normalize_iban(raw)
+                if norm:
+                    targets.add(norm)
+            for match in _IBAN_ANY_RE.findall(page_text):
+                compact = normalize_iban(match)
+                if 15 <= len(compact) <= 34 and sum(ch.isdigit() for ch in compact) >= 8:
+                    targets.add(match)
+                    targets.add(compact)
+            for target in targets:
+                for rect in page.search_for(target):
+                    page.add_redact_annot(rect, fill=(0, 0, 0))
+                if " " not in target and len(target) >= 15:
+                    grouped = " ".join(target[i : i + 4] for i in range(0, len(target), 4))
+                    for rect in page.search_for(grouped):
+                        page.add_redact_annot(rect, fill=(0, 0, 0))
+            page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_REMOVE)
+
+            after_text = page.get_text("text") or ""
+            compact_after = re.sub(r"[\s\u00a0]+", "", after_text).upper()
+            for raw in known_ibans:
+                norm = normalize_iban(raw)
+                if norm and norm in compact_after:
+                    raise ValueError("PDF download blocked: IBAN could not be reliably redacted.")
+            for match in _IBAN_ANY_RE.findall(after_text):
+                compact = normalize_iban(match)
+                if 15 <= len(compact) <= 34 and sum(ch.isdigit() for ch in compact) >= 8:
+                    raise ValueError("PDF download blocked: IBAN-shaped text remained after redaction.")
+
+        return doc.tobytes(garbage=4, deflate=True)
+    finally:
+        doc.close()
+
+
 def _safe_error_text(exc: Exception, settings: Settings) -> str:
     """Redact both secrets and full IBANs from any error shown in the browser."""
     return mask_ibans_in_text(redact_secrets(str(exc), settings))
@@ -676,6 +728,17 @@ def create_app(
             "not_run": sum(1 for c in masked_checks if c.get("status") not in ("PASSED", "FAILED")),
         }
 
+        output_filename = None
+        output_preview = None
+        execution = doc.get("execution")
+        if execution and execution.get("status") == "SUCCEEDED" and execution.get("output_path"):
+            out_path = Path(execution["output_path"]).resolve()
+            allowed_roots = (cfg.outbox_dir.resolve(), cfg.hold_dir.resolve())
+            if out_path.exists() and any(out_path.is_relative_to(root) for root in allowed_roots):
+                output_filename = out_path.name
+                raw_out = out_path.read_text(encoding="utf-8", errors="replace")[:4000]
+                output_preview = mask_ibans_in_text(raw_out)
+
         return render_template(
             "detail.html",
             doc=doc,
@@ -691,17 +754,13 @@ def create_app(
             iban_field_label=iban_field_label,
             old_trusted_iban_masked=old_trusted_iban_masked,
             verified_iban_masked=mask_iban(verified_iban) if verified_iban else None,
+            output_filename=output_filename,
+            output_preview=output_preview,
             demo_otp_mode=cfg.demo_otp_mode,
         )
 
-    @app.route("/documents/<int:doc_id>/preview/<int:page_num>.png")
-    @_require_login
-    def document_preview(doc_id: int, page_num: int):
-        """Serve a redacted PNG preview of one PDF page with IBANs blacked out."""
-        doc = get_document(cfg.db_path, doc_id)
-        if doc is None:
-            abort(404)
-
+    def _collect_known_ibans_for_doc(doc: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+        """Collect all trusted and extracted IBAN strings for one document's redaction."""
         known_ibans: list[str] = []
         for sup in get_trusted_suppliers(cfg.db_path):
             if sup.get("trusted_iban"):
@@ -713,6 +772,58 @@ def create_app(
                 for k, v in sec.items():
                     if "iban" in k.lower() and isinstance(v, dict) and v.get("value"):
                         known_ibans.append(str(v["value"]))
+        return known_ibans, ext
+
+    @app.route("/documents/<int:doc_id>/redacted.pdf")
+    @_require_login
+    def document_redacted_pdf(doc_id: int):
+        """Serve a memory-redacted copy of the PDF with all IBANs permanently blacked out."""
+        doc = get_document(cfg.db_path, doc_id)
+        if doc is None:
+            abort(404)
+        known_ibans, _ = _collect_known_ibans_for_doc(doc)
+        try:
+            pdf_bytes = _render_redacted_pdf_bytes(Path(doc["file_path"]), known_ibans=known_ibans)
+            disposition = "attachment" if request.args.get("download") == "1" else "inline"
+            safe_name = f"redacted_doc_{doc_id}.pdf"
+            return Response(
+                pdf_bytes,
+                mimetype="application/pdf",
+                headers={"Content-Disposition": f'{disposition}; filename="{safe_name}"'},
+            )
+        except ValueError as exc:
+            return Response(mask_ibans_in_text(str(exc)), status=422, mimetype="text/plain")
+
+    @app.route("/documents/<int:doc_id>/output")
+    @_require_login
+    def document_output_file(doc_id: int):
+        """Download the mock payment/draft/hold JSON generated after human approval (IBAN-masked)."""
+        doc = get_document(cfg.db_path, doc_id)
+        if doc is None:
+            abort(404)
+        execution = doc.get("execution")
+        if not execution or execution.get("status") != "SUCCEEDED" or not execution.get("output_path"):
+            abort(404)
+        out_path = Path(execution["output_path"]).resolve()
+        allowed_roots = (cfg.outbox_dir.resolve(), cfg.hold_dir.resolve())
+        if not out_path.exists() or not any(out_path.is_relative_to(root) for root in allowed_roots):
+            abort(404)
+        safe_body = mask_ibans_in_text(out_path.read_text(encoding="utf-8", errors="replace"))
+        return Response(
+            safe_body,
+            mimetype="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{out_path.name}"'},
+        )
+
+    @app.route("/documents/<int:doc_id>/preview/<int:page_num>.png")
+    @_require_login
+    def document_preview(doc_id: int, page_num: int):
+        """Serve a redacted PNG preview of one PDF page with IBANs blacked out."""
+        doc = get_document(cfg.db_path, doc_id)
+        if doc is None:
+            abort(404)
+
+        known_ibans, ext = _collect_known_ibans_for_doc(doc)
 
         field_key = (request.args.get("field") or "").strip()
         bbox, is_iban = _find_highlight_box(ext, field_key, page_num) if ext else (None, False)

@@ -202,12 +202,17 @@ def test_list_filters_approve_once_refuse_twice_and_bank_letter_blocked(
     f_stat = client.get("/?status=FLAGGED").get_data(as_text=True)
     assert "05_bank_change_letter_supplier_a.pdf" in f_stat and "01_invoice_supplier_a.pdf" not in f_stat
 
-    # Approve #1 once -> succeeds & creates payment JSON
+    # Approve #1 once -> succeeds & creates payment JSON viewable/downloadable without full IBAN
     tok = _extract_csrf(client.get(f"/documents/{r1['document_id']}").get_data(as_text=True))
     res_ok = client.post(f"/documents/{r1['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
     assert res_ok.status_code == 200
     assert (settings.outbox_dir / f"payment_doc_{r1['document_id']}.json").exists()
     assert "APPROVED" in res_ok.get_data(as_text=True)
+    assert "Sent Output File" in res_ok.get_data(as_text=True)
+    out_res = client.get(f"/documents/{r1['document_id']}/output")
+    assert out_res.status_code == 200
+    assert "application/json" in out_res.mimetype
+    assert OLD_IBAN not in out_res.get_data(as_text=True)
 
     # Approve #1 twice -> refused
     res_dup = client.post(f"/documents/{r1['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
@@ -260,10 +265,23 @@ def test_iban_preview_redaction_and_hide_unredactable_image_page(seeded_db: Path
     assert png_res.mimetype == "image/png"
     assert png_res.data[:8] == b"\x89PNG\r\n\x1a\n"
 
-    # Page with embedded raster image is hidden (422) rather than risking unredacted IBAN
+    # Redacted PDF download returns valid PDF with zero extractable full IBAN
+    pdf_res = client.get(f"/documents/{r_clean['document_id']}/redacted.pdf?download=1")
+    assert pdf_res.status_code == 200
+    assert pdf_res.mimetype == "application/pdf"
+    red_doc = fitz.open(stream=pdf_res.data, filetype="pdf")
+    try:
+        extracted_after = "".join(p.get_text("text") for p in red_doc)
+    finally:
+        red_doc.close()
+    assert OLD_IBAN not in extracted_after.replace(" ", "")
+
+    # Page with embedded raster image is hidden (422) for both PNG preview and redacted PDF
     img_res = client.get(f"/documents/{r_img['document_id']}/preview/1.png")
     assert img_res.status_code == 422
     assert "embedded images" in img_res.get_data(as_text=True).lower()
+    img_pdf_res = client.get(f"/documents/{r_img['document_id']}/redacted.pdf")
+    assert img_pdf_res.status_code == 422
 
 
 def test_ui_otp_demo_off_wrong_expiry_lockout_equal_iban_and_recheck(seeded_db: Path, tmp_path: Path) -> None:

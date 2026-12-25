@@ -19,7 +19,7 @@
       <path d="m7 9 5-5 5 5"/>
       <path d="M4 20h16"/>
     </svg>
-    Upload PDF
+    Upload &amp; Send Invoice PDF
   </button>
   {% endif %}
 </div>
@@ -167,20 +167,23 @@
   </div>
 
   {% if session.get('role') == 'approver' %}
-  <!-- Compact upload drawer -->
+  <!-- Compact upload & send drawer -->
   <div id="upload-drawer" class="drawer-panel">
-    <form class="filter-row" method="post" action="{{ url_for('upload') }}" enctype="multipart/form-data" data-loading-text="Checking PDF...">
+    <form class="filter-row" method="post" action="{{ url_for('upload') }}" enctype="multipart/form-data" data-loading-text="Sending PDF for check...">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div>
-        <label for="pdf_file">Choose one PDF (max 20 MB)</label>
+        <label for="pdf_file">Choose one Invoice or Letter PDF (max 20 MB)</label>
         <input id="pdf_file" name="pdf_file" type="file" accept=".pdf,application/pdf" required>
       </div>
       <div>
         <label for="as_of">Check Date (optional)</label>
         <input id="as_of" name="as_of" type="date">
       </div>
-      <button class="btn btn-primary btn-sm" type="submit">Process PDF</button>
+      <button class="btn btn-primary btn-sm" type="submit">Send PDF for Invoice Check</button>
     </form>
+    <p class="muted mt-xs mb-0">
+      Sends one PDF through Python checks and opens the invoice review page. Uses live Gemini when <code>GEMINI_API_KEY</code> is set, or saved replay samples otherwise.
+    </p>
   </div>
   {% endif %}
 
