@@ -145,3 +145,25 @@ def test_outbox_failure_records_failed_and_retry_exec_succeeds_once(
     # Second retry-exec is refused (never executes twice)
     with pytest.raises(ExecutionRefusedError, match="already executed"):
         retry_execution(seeded_db, r1["document_id"], outbox_dir=ok_outbox, hold_dir=hold)
+
+
+def test_evaluate_counts_line_items_and_fails_on_unverified_line_item() -> None:
+    from evaluation.evaluate import _evidence_summary
+
+    sample_ext = {
+        "invoice": {
+            "supplier_name": {"value": "Acme", "verified": True},
+            "invoice_number": {"value": "INV-1", "verified": True},
+            "line_items": [
+                {
+                    "description": {"value": "Widget", "verified": True},
+                    "quantity": {"value": "2", "verified": False},
+                    "line_total": {"value": "100.00", "verified": True},
+                }
+            ],
+        }
+    }
+    ok, total, unverified = _evidence_summary(sample_ext)
+    assert ok == 4
+    assert total == 5
+    assert unverified == ["line_items[1].quantity"]

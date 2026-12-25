@@ -52,19 +52,36 @@ def _extract_value_map(verified_extraction: dict[str, Any] | None) -> dict[str, 
     }
 
 
-def _evidence_summary(verified_extraction: dict[str, Any] | None, required_keys: list[str]) -> tuple[int, int]:
+def _evidence_summary(verified_extraction: dict[str, Any] | None) -> tuple[int, int, list[str]]:
+    """Count every non-null extracted field (including every line item field)."""
     if not verified_extraction:
-        return 0, 0
+        return 0, 0, []
     section = verified_extraction.get("invoice") or verified_extraction.get("bank_change_letter") or {}
     verified_count = 0
     total_count = 0
-    for k in required_keys:
-        fld = section.get(k)
+    unverified_paths: list[str] = []
+
+    for k, fld in section.items():
+        if k == "line_items" and isinstance(fld, list):
+            for idx, item in enumerate(fld, start=1):
+                if not isinstance(item, dict):
+                    continue
+                for lk, lfld in item.items():
+                    if isinstance(lfld, dict) and lfld.get("value") is not None:
+                        total_count += 1
+                        if lfld.get("verified"):
+                            verified_count += 1
+                        else:
+                            unverified_paths.append(f"line_items[{idx}].{lk}")
+            continue
         if isinstance(fld, dict) and fld.get("value") is not None:
             total_count += 1
             if fld.get("verified"):
                 verified_count += 1
-    return verified_count, total_count
+            else:
+                unverified_paths.append(k)
+
+    return verified_count, total_count, unverified_paths
 
 
 def _arithmetic_signature(checks: list[dict[str, Any]]) -> list[tuple[str, str, str | None, str | None]]:
@@ -186,7 +203,7 @@ def evaluate(
             actual_overdue = bool(res.get("overdue"))
             key_vals = exp["key_values"]
             actual_vals = _extract_value_map(res.get("verified_extraction"))
-            ver_ok, ver_tot = _evidence_summary(res.get("verified_extraction"), list(key_vals.keys()))
+            ver_ok, ver_tot, unverified_paths = _evidence_summary(res.get("verified_extraction"))
 
             mismatches: list[str] = []
             if actual_status != exp["expected_status"]:
@@ -202,8 +219,12 @@ def evaluate(
                         mismatches.append(f"{k}={got_v!r} != {expected_v!r}")
                 elif got_v != expected_v:
                     mismatches.append(f"{k}={got_v!r} != {expected_v!r}")
-            if ver_tot > 0 and ver_ok != ver_tot:
-                mismatches.append(f"evidence verified {ver_ok}/{ver_tot}")
+            if unverified_paths:
+                mismatches.append(
+                    f"unverified field(s) ({ver_ok}/{ver_tot}): {', '.join(unverified_paths)}"
+                )
+            elif ver_tot == 0 and res.get("status") != "FAILED":
+                mismatches.append("no extracted fields found to verify")
             if res.get("error"):
                 mismatches.append(f"error={res['error']}")
 
@@ -218,7 +239,7 @@ def evaluate(
                 f"       Expected: {exp['expected_status']} / {exp['expected_action']} | "
                 f"Actual: {actual_status}{od_str} / {actual_action}"
             )
-            print(f"       Evidence verified: {ver_ok}/{ver_tot} key fields")
+            print(f"       Evidence verified: {ver_ok}/{ver_tot} fields (incl. line items)")
             if mismatches:
                 print(f"       Details: {'; '.join(mismatches)}")
 
