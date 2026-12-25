@@ -84,12 +84,25 @@
           <p class="muted mt-1 mb-0">
             By <strong>{{ doc.decided_by }}</strong> ({{ doc.decided_at|short_ts }}).
             {% if doc.status == 'APPROVED' %}
-              Approved payments stay locked for safety.
+              Previous file archived automatically if you reopen.
             {% else %}
-              You can edit a value below to recheck this document.
+              You can edit a value below or reopen to recheck anytime.
             {% endif %}
           </p>
         </div>
+        <details class="override-details mt-1">
+          <summary>Reopen to edit or change decision</summary>
+          <form method="post" action="{{ url_for('action_reopen', doc_id=doc.id) }}" class="mt-1">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="inline-form">
+              <div class="flex-grow-md">
+                <label for="reopen_reason">Reason to reopen (required)</label>
+                <input class="full-width" id="reopen_reason" name="reason" type="text" placeholder="Why are you reopening this bill?" required>
+              </div>
+              <button class="btn btn-primary btn-sm" type="submit">Reopen Document</button>
+            </div>
+          </form>
+        </details>
       {% elif doc.status == 'FAILED' %}
         <p class="muted mb-0">This file could not be read and cannot be approved.</p>
       {% else %}
@@ -199,18 +212,6 @@
         </div>
       </div>
       <a class="btn btn-primary btn-sm" href="{{ url_for('iban_change', doc_id=doc.id) }}">Start Two-Step Verification &rarr;</a>
-    </div>
-    {% endif %}
-
-    <!-- Sent Output File -->
-    {% if output_filename %}
-    <div class="card">
-      <div class="gap-row flex-between mb-1">
-        <h2 class="mb-0">Sent Output File</h2>
-        <a class="btn btn-primary btn-sm" href="{{ url_for('document_output_file', doc_id=doc.id) }}">Download JSON</a>
-      </div>
-      <p class="muted mb-1"><span class="mono">{{ output_filename }}</span> (local mock file — bank account masked).</p>
-      <pre class="code-preview">{{ output_preview }}</pre>
     </div>
     {% endif %}
 

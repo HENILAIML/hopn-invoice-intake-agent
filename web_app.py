@@ -66,6 +66,7 @@ from src.approval import (
     correct_field,
     override_document,
     recheck_document,
+    reopen_document,
     resolve_finding,
 )
 from src.checks import mask_iban, mask_ibans_in_text, normalize_iban
@@ -947,6 +948,29 @@ def create_app(
                 mask_ibans_in_text(
                     f"Corrected {res['field_path']}. New status: {res['new_status']} ({res['new_proposed_action']})."
                 ),
+                "success",
+            )
+        except ApprovalError as exc:
+            flash(f"Refused: {_safe_error_text(exc, cfg)}", "error")
+        return redirect(url_for("document_detail", doc_id=doc_id))
+
+    @app.route("/documents/<int:doc_id>/reopen", methods=["POST"])
+    @_require_approver
+    def action_reopen(doc_id: int):
+        """Explicitly reopen a decided document (including APPROVED) with a required reason."""
+        reason = (request.form.get("reason") or "").strip()
+        try:
+            res = reopen_document(
+                cfg.db_path,
+                doc_id,
+                user=session["user"],
+                reason=reason,
+                outbox_dir=cfg.outbox_dir,
+                hold_dir=cfg.hold_dir,
+            )
+            extra = " Previous output file archived." if res.get("archived_output_path") else ""
+            flash(
+                f"Reopened: {res['old_status']} -> {res['new_status']} ({res['new_proposed_action']}).{extra}",
                 "success",
             )
         except ApprovalError as exc:

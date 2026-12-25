@@ -702,6 +702,153 @@ def recheck_document(
         conn.close()
 
 
+def reopen_document(
+    db_path: Path,
+    doc_id: int,
+    *,
+    user: str,
+    reason: str,
+    outbox_dir: Path,
+    hold_dir: Path,
+    as_of: date | None = None,
+) -> dict[str, Any]:
+    """Explicitly reopen a decided document (including APPROVED) with a required written reason.
+
+    Preserves the full immutable audit_log history, archives any previous local output file
+    under <dir>/superseded/ (never silently deletes it and never leaves a stale active payment
+    file behind), clears the decision lock, and reruns ALL Python checks before re-approval.
+    """
+    reviewer = _assert_not_blank(user, "Approver name")
+    clean_reason = _assert_not_blank(reason, "Reopen reason")
+
+    conn = connect(db_path)
+    archived_path_str: str | None = None
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        doc = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        if doc is None:
+            raise ApprovalError(f"Document #{doc_id} not found.")
+        if doc["status"] == "FAILED":
+            raise ApprovalError(f"Document #{doc_id} is FAILED and cannot be reopened.")
+        if doc["decided_action"] is None and doc["status"] in REVIEWABLE_STATUSES:
+            raise ApprovalError(f"Document #{doc_id} is already open for review.")
+        if not doc["verified_extraction_json"]:
+            raise ApprovalError(f"Document #{doc_id} has no extraction to reopen.")
+
+        prev_exec = conn.execute("SELECT output_path FROM executions WHERE document_id = ?", (doc_id,)).fetchone()
+        if prev_exec and prev_exec["output_path"]:
+            old_file = Path(prev_exec["output_path"]).resolve()
+            allowed_roots = (outbox_dir.resolve(), hold_dir.resolve())
+            if old_file.exists() and any(old_file.is_relative_to(root) for root in allowed_roots):
+                superseded_dir = old_file.parent / "superseded"
+                superseded_dir.mkdir(parents=True, exist_ok=True)
+                stamp = utc_now_iso().replace(":", "").replace("+", "_").replace(".", "")
+                target = superseded_dir / f"{old_file.stem}_{stamp}{old_file.suffix}"
+                old_file.replace(target)
+                archived_path_str = str(target)
+
+        prev_snapshot = {
+            "previous_status": doc["status"],
+            "previous_action": doc["decided_action"],
+            "previous_decided_by": doc["decided_by"],
+            "previous_decided_at": doc["decided_at"],
+            "archived_output_path": archived_path_str,
+        }
+
+        conn.execute("DELETE FROM executions WHERE document_id = ?", (doc_id,))
+        conn.execute("DELETE FROM approvals WHERE document_id = ?", (doc_id,))
+
+        extraction = VerifiedExtractionResult.model_validate_json(doc["verified_extraction_json"])
+        trusted = [dict(r) for r in conn.execute("SELECT * FROM trusted_suppliers ORDER BY id").fetchall()]
+        earlier = get_earlier_documents_for_dup_check(conn, exclude_document_id=doc_id)
+        raw_hidden = json.loads(doc["hidden_spans_json"] or "[]")
+        hidden_spans = [
+            TextSpan(
+                text=h["text"],
+                page=h["page"],
+                bbox=h.get("bbox", [0.0, 0.0, 0.0, 0.0]),
+                hidden_reasons=tuple(h.get("reasons", ())),
+            )
+            for h in raw_hidden
+        ]
+        doc_read = DocumentReadResult(
+            pages=[],
+            visible_text_for_model=doc["visible_text"] or "",
+            hidden_spans=hidden_spans,
+            has_hidden_text=bool(hidden_spans),
+        )
+        effective_as_of = as_of or date.fromisoformat(doc["as_of_date"])
+        summary = run_all_checks(
+            sha256=doc["sha256"],
+            extraction=extraction,
+            doc_read=doc_read,
+            trusted_suppliers=trusted,
+            earlier_documents=earlier,
+            as_of=effective_as_of,
+        )
+        proposal = propose_action(extraction, summary)
+
+        conn.execute(
+            """
+            UPDATE documents
+            SET status = ?, proposed_action = ?, proposal_reason = ?, confidence = ?,
+                overdue = ?, overdue_days = ?, extracted_iban_masked = ?,
+                checks_json = ?, matched_supplier_id = ?,
+                decided_action = NULL, decided_by = NULL, decided_at = NULL, executed_at = NULL
+            WHERE id = ?
+            """,
+            (
+                proposal.status,
+                proposal.proposed_action,
+                proposal.reason,
+                proposal.confidence,
+                int(proposal.overdue),
+                proposal.overdue_days,
+                summary.extracted_iban_masked,
+                json.dumps(summary.to_dict()),
+                summary.matched_supplier_id,
+                doc_id,
+            ),
+        )
+        conn.execute("DELETE FROM findings WHERE document_id = ?", (doc_id,))
+        for f in summary.findings:
+            conn.execute(
+                """
+                INSERT INTO findings (document_id, code, severity, category, message, evidence, related_document_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (doc_id, f.code, f.severity, f.category, f.message, f.evidence, f.related_document_id),
+            )
+        append_audit(
+            conn,
+            document_id=doc_id,
+            event_type="DOCUMENT_REOPENED",
+            proposal=proposal.proposed_action,
+            reason=proposal.reason,
+            confidence=proposal.confidence,
+            approver_name=reviewer,
+            decision="REOPEN",
+            override_reason=clean_reason,
+            old_status=doc["status"],
+            new_status=proposal.status,
+            details=prev_snapshot,
+        )
+        conn.execute("COMMIT")
+        return {
+            "document_id": doc_id,
+            "old_status": doc["status"],
+            "new_status": proposal.status,
+            "new_proposed_action": proposal.proposed_action,
+            "archived_output_path": archived_path_str,
+        }
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
 def update_trusted_supplier_iban(
     db_path: Path,
     *,

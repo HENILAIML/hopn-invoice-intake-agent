@@ -202,13 +202,13 @@ def test_list_filters_approve_once_refuse_twice_and_bank_letter_blocked(
     f_stat = client.get("/?status=FLAGGED").get_data(as_text=True)
     assert "05_bank_change_letter_supplier_a.pdf" in f_stat and "01_invoice_supplier_a.pdf" not in f_stat
 
-    # Approve #1 once -> succeeds & creates payment JSON viewable/downloadable without full IBAN
+    # Approve #1 once -> succeeds & creates payment JSON on disk (masked)
     tok = _extract_csrf(client.get(f"/documents/{r1['document_id']}").get_data(as_text=True))
     res_ok = client.post(f"/documents/{r1['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
     assert res_ok.status_code == 200
     assert (settings.outbox_dir / f"payment_doc_{r1['document_id']}.json").exists()
     assert "APPROVED" in res_ok.get_data(as_text=True)
-    assert "Sent Output File" in res_ok.get_data(as_text=True)
+    assert "Download JSON" not in res_ok.get_data(as_text=True)
     out_res = client.get(f"/documents/{r1['document_id']}/output")
     assert out_res.status_code == 200
     assert "application/json" in out_res.mimetype
@@ -621,3 +621,52 @@ def test_add_new_verified_supplier_unlocks_payment_and_blocks_duplicates(
     r_pay = client.post(f"/documents/{res['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
     assert "APPROVED" in r_pay.get_data(as_text=True)
     assert (settings.outbox_dir / f"payment_doc_{res['document_id']}.json").exists()
+
+
+def test_reopen_approved_archives_payment_keeps_audit_and_reruns_checks(
+    seeded_db: Path, tmp_path: Path, sample_fake_extractor, samples_dir: Path
+) -> None:
+    """Explicit audited Reopen unlocks an APPROVED doc, archives its old payment file,
+    keeps full audit history, and reruns all checks before allowing re-approval.
+    """
+    r1 = process_document(samples_dir / "01_invoice_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    app, settings = _make_test_app(seeded_db, tmp_path)
+    client = app.test_client()
+    _login(client, "alice", "approver-pass-test")
+    tok = _extract_csrf(client.get(f"/documents/{r1['document_id']}").get_data(as_text=True))
+
+    # Approve #1 -> payment file created
+    client.post(f"/documents/{r1['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
+    pay_file = settings.outbox_dir / f"payment_doc_{r1['document_id']}.json"
+    assert pay_file.exists()
+
+    # Reopen without reason is refused
+    r_no_reason = client.post(f"/documents/{r1['document_id']}/reopen", data={"csrf_token": tok, "reason": "   "}, follow_redirects=True)
+    assert "required" in r_no_reason.get_data(as_text=True)
+    assert pay_file.exists()
+
+    # Reopen with reason -> old payment file archived under superseded/, doc returns to PENDING_APPROVAL
+    r_reopen = client.post(
+        f"/documents/{r1['document_id']}/reopen",
+        data={"csrf_token": tok, "reason": "Need to update payment reference"},
+        follow_redirects=True,
+    )
+    assert "Reopened: APPROVED -&gt; PENDING_APPROVAL" in r_reopen.get_data(as_text=True)
+    assert not pay_file.exists()
+    archived = list((settings.outbox_dir / "superseded").glob(f"payment_doc_{r1['document_id']}_*.json"))
+    assert len(archived) == 1
+
+    # Audit log keeps full prior history plus reopen reason
+    audit_html = client.get("/audit").get_data(as_text=True)
+    assert "Need to update payment reference" in audit_html
+
+    # Edit payment reference cleanly & re-approve
+    r_edit = client.post(
+        f"/documents/{r1['document_id']}/correct",
+        data={"csrf_token": tok, "field_path": "payment_reference", "new_value": "REF-UPDATED-101", "reason": "Updated per email"},
+        follow_redirects=True,
+    )
+    assert "Corrected payment_reference" in r_edit.get_data(as_text=True)
+    r_repay = client.post(f"/documents/{r1['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
+    assert "APPROVED" in r_repay.get_data(as_text=True)
+    assert pay_file.exists()
