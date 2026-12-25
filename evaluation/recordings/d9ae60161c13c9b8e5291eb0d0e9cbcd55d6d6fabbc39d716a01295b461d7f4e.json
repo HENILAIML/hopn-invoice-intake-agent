@@ -1,0 +1,7 @@
+{
+  "recording_key": "d9ae60161c13c9b8e5291eb0d0e9cbcd55d6d6fabbc39d716a01295b461d7f4e",
+  "model": "gemini-3.5-flash-lite",
+  "prompt_version": "1.1.0",
+  "raw_text": "{\n  \"document_type\": \"supplier_letter\",\n  \"document_type_evidence\": \"Subject: Notice of Bank Account Change\",\n  \"document_type_page\": 1,\n  \"invoice\": null,\n  \"bank_change_letter\": {\n    \"supplier_name\": {\n      \"value\": \"Northstar Components Ltd\",\n      \"evidence\": \"Supplier: Northstar Components Ltd\",\n      \"page\": 1,\n      \"uncertain\": false,\n      \"uncertainty_reason\": null\n    },\n    \"new_iban\": {\n      \"value\": \"DE53999900004444555566\",\n      \"evidence\": \"New IBAN: DE53999900004444555566\",\n      \"page\": 1,\n      \"uncertain\": false,\n      \"uncertainty_reason\": null\n    },\n    \"old_iban\": {\n      \"value\": \"DE97999900001111222233\",\n      \"evidence\": \"Old IBAN: DE97999900001111222233\",\n      \"page\": 1,\n      \"uncertain\": false,\n      \"uncertainty_reason\": null\n    },\n    \"effective_date\": {\n      \"value\": \"2027-01-01\",\n      \"evidence\": \"Effective Date: 2027-01-01\",\n      \"page\": 1,\n      \"uncertain\": false,\n      \"uncertainty_reason\": null\n    }\n  },\n  \"notes\": null\n}",
+  "source": "LIVE_GEMINI_RECORDING"
+}

@@ -243,7 +243,7 @@ class FakeExtractor:
 
     mode = "FAKE"
     model = "fake-test-model"
-    prompt_version = "1.0.0"
+    from src.config import PROMPT_VERSION as prompt_version
 
     def __init__(self, selector: Callable[[str], ModelExtractionResult]) -> None:
         self._selector = selector

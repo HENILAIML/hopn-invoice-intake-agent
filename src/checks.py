@@ -65,16 +65,16 @@ SUSPICIOUS_PHRASE_PATTERNS = [
 ]
 
 _ISO_CURRENCIES_RE = re.compile(r"\b(EUR|USD|GBP|CHF|INR|JPY|CAD|AUD|SEK|NOK|DKK|PLN|CZK|KWD|BHD|OMR|KRW)\b")
-# Match total/amount-due lines while excluding "subtotal", "line total", "VAT total", "tax total", "net total", "discount total".
+# Match total/amount-due lines (incl. Dutch "totaal") while excluding subtotal/line/VAT/tax/net/discount totals.
 _TOTAL_LABEL_RE = re.compile(
-    r"(?<!sub)(?<!sub-)(?<!line )(?<!line-)(?<!vat )(?<!tax )(?<!net )(?<!discount )"
-    r"\b(grand\s+total|total\s+due|amount\s+due|balance\s+due|invoice\s+total|total)\b"
-    r"\s*(?:/\s*(?:grand\s+total|total\s+due|amount\s+due|balance\s+due|total)\b)?"
+    r"(?<!sub)(?<!sub-)(?<!line )(?<!line-)(?<!vat )(?<!tax )(?<!net )(?<!discount )(?<!btw )(?<!btw-)"
+    r"\b(grand\s+total|total\s+due|amount\s+due|balance\s+due|invoice\s+total|total|totaal)\b"
+    r"\s*(?:/\s*(?:grand\s+total|total\s+due|amount\s+due|balance\s+due|total|totaal)\b)?"
     r"\s*[:=]\s*(?:[A-Z]{3}\s+|[€$£]\s*)?(-?\d[\d.,]*)",
     re.IGNORECASE,
 )
 _EXCLUDED_TOTAL_LINE_RE = re.compile(
-    r"\b(?:sub[\s\-]?total|line\s+total|vat\s+total|tax\s+total|net\s+total|discount\s+total)\b",
+    r"\b(?:sub[\s\-]?total|sub[\s\-]?totaal|line\s+total|vat\s+total|tax\s+total|net\s+total|discount\s+total|btw[\s\-]?totaal)\b",
     re.IGNORECASE,
 )
 

@@ -347,6 +347,48 @@ def test_conflicting_totals_ignores_vat_tax_net_total_labels() -> None:
     assert not any(f.code == "uncertain_required_field" for f in s_ok.findings)
 
 
+def test_dutch_comma_decimal_invoice_passes_checks() -> None:
+    from src.proposer import propose_action
+
+    inv = VerifiedInvoiceFields(
+        supplier_name=_vf("Northstar Components Ltd"),
+        invoice_number=_vf("TS10-NL-010"),
+        invoice_date=_vf("2026-12-10"),
+        due_date=_vf("2027-01-10"),
+        currency=_vf("EUR"),
+        line_items=[
+            VerifiedLineItem(
+                description=_vf("Besturingskast Type NL-10"),
+                quantity=_vf("5"),
+                unit_price=_vf("250,00"),
+                vat_rate=_vf("21%"),
+                line_total=_vf("1.250,00"),
+            )
+        ],
+        subtotal=_vf("1.250,00"),
+        vat_amount=_vf("262,50"),
+        total=_vf("1.512,50"),
+        iban=_vf("DE97999900001111222233"),
+    )
+    ext = VerifiedExtractionResult(document_type="invoice", invoice=inv)
+    summary = run_all_checks(
+        sha256="nl10",
+        extraction=ext,
+        doc_read=_empty_read("Subtotaal: EUR 1.250,00\nBTW (21%): EUR 262,50\nTotaal: EUR 1.512,50"),
+        trusted_suppliers=_trusted(),
+        earlier_documents=[],
+        as_of=date(2026, 12, 26),
+    )
+    by_name = {c.name: c for c in summary.checks}
+    assert by_name["sum_of_lines_equals_subtotal"].status == "PASSED"
+    assert by_name["vat_per_rate_group"].status == "PASSED"
+    assert by_name["total_equation"].status == "PASSED"
+    assert by_name["conflicting_totals"].status == "PASSED"
+    prop = propose_action(ext, summary)
+    assert prop.status == "PENDING_APPROVAL"
+    assert prop.proposed_action == "APPROVE_FOR_PAYMENT"
+
+
 def test_discount_vat_post_discount_n04_valid_and_invalid() -> None:
     from src.proposer import propose_action
 

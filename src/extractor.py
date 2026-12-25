@@ -34,7 +34,8 @@ STRICT RULES:
    - Set "page" to the 1-indexed page number where the quote appears (matching "--- PAGE N ---").
    - If a value is missing, set value, evidence, and page to null.
    - Keep numeric values as written (or clean decimal string without currency symbol) and NEVER guess or assume a missing currency, VAT rate, or date format.
-   - If a date is ambiguous (e.g. 03/04/2026), a number is ambiguous (e.g. 1.210), or two different totals appear, set "uncertain": true and explain in "uncertainty_reason". Never choose silently.
+   - If a date is ambiguous (e.g. 03/04/2026), a number has only one ambiguous 3-digit separator (e.g. 1.210 or 1,210), or two different totals appear, set "uncertain": true and explain in "uncertainty_reason". Never choose silently.
+   - Standard dual-separator numbers such as 1.250,00 (European: dot thousands, comma decimals) or 1,250.00 (US/UK: comma thousands, dot decimals) and single-separator 2-decimal numbers such as 262,50 are UNAMBIGUOUS; do NOT mark them uncertain.
 5. Output ONLY valid JSON matching the requested schema. Do not invent values or quotes.
 """
 
