@@ -1,20 +1,29 @@
 {% extends "base.html" %}
 {% block title %}Audit Log — HOPn Document Intake{% endblock %}
 {% block content %}
-<div class="card table-scroll">
-  <h2>Append-Only Audit Log (UTC)</h2>
+<div class="page-title-row">
+  <div>
+    <h1 class="page-title">Audit Log</h1>
+    <p class="page-subtitle">Immutable append-only history of every decision &amp; execution (UTC)</p>
+  </div>
+</div>
+
+<div class="card card-flush">
+  <div class="card-header">
+    <h2>Entries <span class="muted">({{ entries|length }})</span></h2>
+  </div>
+  <div class="table-scroll">
   {% if not entries %}
-    <p class="muted">Audit log is empty.</p>
+    <p class="muted" style="padding: 2rem 1.25rem; text-align: center; margin: 0;">Audit log is empty.</p>
   {% else %}
   <table>
     <thead>
       <tr>
-        <th>ID</th>
-        <th>Timestamp (UTC)</th>
+        <th>#</th>
+        <th>Time (UTC)</th>
         <th>Doc</th>
         <th>Event</th>
         <th>Proposal</th>
-        <th>Confidence</th>
         <th>Status Change</th>
         <th>User</th>
         <th>Decision</th>
@@ -25,21 +34,21 @@
     <tbody>
       {% for e in entries %}
       <tr>
-        <td class="mono">#{{ e.id }}</td>
-        <td class="mono">{{ e.timestamp }}</td>
+        <td class="mono muted tabular">{{ e.id }}</td>
+        <td class="mono muted tabular">{{ e.timestamp }}</td>
         <td class="mono">{% if e.document_id %}<a href="{{ url_for('document_detail', doc_id=e.document_id) }}">#{{ e.document_id }}</a>{% else %}-{% endif %}</td>
-        <td class="mono">{{ e.event_type }}</td>
-        <td class="mono">{{ e.proposal or '-' }}</td>
-        <td>{{ e.confidence or '-' }}</td>
-        <td class="mono">{{ (e.old_status or '-') ~ ' -> ' ~ (e.new_status or '-') }}</td>
+        <td><span class="badge badge-muted">{{ e.event_type }}</span></td>
+        <td class="mono">{{ e.proposal|short_action if e.proposal else '-' }}</td>
+        <td class="mono muted">{{ (e.old_status|short_status if e.old_status else '-') ~ ' → ' ~ (e.new_status|short_status if e.new_status else '-') }}</td>
         <td>{{ e.approver_name or '-' }}</td>
-        <td class="mono">{{ e.decision or '-' }}</td>
+        <td class="mono">{{ e.decision|short_action if e.decision else '-' }}</td>
         <td>{{ e.override_reason or e.reason or '-' }}</td>
-        <td>{{ e.execution_result or '-' }}</td>
+        <td class="muted">{{ e.execution_result or '-' }}</td>
       </tr>
       {% endfor %}
     </tbody>
   </table>
   {% endif %}
+  </div>
 </div>
 {% endblock %}

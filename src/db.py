@@ -366,7 +366,7 @@ def list_documents(db_path: Path) -> list[dict[str, Any]]:
             """
             SELECT id, filename, document_type, status, proposed_action,
                    confidence, overdue, overdue_days, supplier_name,
-                   invoice_number, currency, total, decided_action, decided_by,
+                   invoice_number, invoice_date_iso, currency, total, decided_action, decided_by,
                    error_message, created_at
             FROM documents
             ORDER BY id

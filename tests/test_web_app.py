@@ -365,3 +365,34 @@ def test_xss_escaping_and_bad_or_oversized_uploads(seeded_db: Path, tmp_path: Pa
     # Oversized upload rejected with HTTP 413
     res_big = client.post("/upload", data={"csrf_token": tok, "pdf_file": (io.BytesIO(b"%PDF-1.4\n" + b"0" * 2048), "big.pdf")}, content_type="multipart/form-data")
     assert res_big.status_code == 413
+
+
+def test_ui_redesign_controls_eye_toggle_and_csp(
+    seeded_db: Path, tmp_path: Path, sample_fake_extractor, samples_dir: Path
+) -> None:
+    """Verify login eye toggle, same-origin CSP, compact summary bar, and overdue/issue-date filters."""
+    process_document(samples_dir / "01_invoice_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    process_document(samples_dir / "07_overdue_invoice_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+
+    app, _ = _make_test_app(seeded_db, tmp_path)
+    client = app.test_client()
+
+    login_res = client.get("/login")
+    login_html = login_res.get_data(as_text=True)
+    assert 'data-toggle-password="password"' in login_html
+    csp = login_res.headers.get("Content-Security-Policy", "")
+    assert "script-src 'self'" in csp and "unsafe-inline" not in csp
+    assert client.get("/static/app.js").status_code == 200
+
+    _login(client, "alice", "approver-pass-test")
+    dash_html = client.get("/").get_data(as_text=True)
+    for label in ("Pending", "Flagged", "Overdue", "Approved", "Rejected", "Filters", "Issue Date"):
+        assert label in dash_html
+
+    overdue_html = client.get("/?overdue=1").get_data(as_text=True)
+    assert "07_overdue_invoice_supplier_a.pdf" in overdue_html
+    assert "01_invoice_supplier_a.pdf" not in overdue_html
+
+    date_html = client.get("/?issue_date=2026-12-01").get_data(as_text=True)
+    assert "01_invoice_supplier_a.pdf" in date_html
+    assert "07_overdue_invoice_supplier_a.pdf" not in date_html

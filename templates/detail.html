@@ -43,7 +43,7 @@
         <p class="muted">No open or historical findings.</p>
       {% else %}
         {% for f in findings %}
-        <div style="border-top: 1px solid #eceff3; padding-top: 0.6rem; margin-top: 0.6rem;">
+        <div style="border-top: 1px solid #ede3e3; padding-top: 0.7rem; margin-top: 0.7rem;">
           <div class="gap-row">
             <span class="badge {% if f.resolved %}badge-ok{% else %}badge-bad{% endif %}">{{ 'RESOLVED' if f.resolved else 'OPEN' }}</span>
             <span class="badge badge-muted">{{ f.severity }}</span>
@@ -104,7 +104,7 @@
             <button class="btn" type="submit">Recheck Document</button>
           </form>
         </div>
-        <form method="post" action="{{ url_for('action_override', doc_id=doc.id) }}" style="border-top: 1px solid #eceff3; padding-top: 0.75rem;">
+        <form method="post" action="{{ url_for('action_override', doc_id=doc.id) }}" style="border-top: 1px solid #ede3e3; padding-top: 0.85rem;">
           <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
           <div class="inline-form">
             <div>

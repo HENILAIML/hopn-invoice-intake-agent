@@ -3,20 +3,25 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{% block title %}HOPn Document Intake Review{% endblock %}</title>
+  <title>{% block title %}HOPn Document Intake{% endblock %}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
+  <div class="topbar-accent" aria-hidden="true"></div>
   <header class="topbar">
-    <div>
-      <a class="brand" href="{{ url_for('index') }}">HOPn Document Intake</a>
-      <span class="brand-sub">AI reads. Python judges. A human approves.</span>
-    </div>
+    <a class="brand-wrap" href="{{ url_for('index') }}">
+      <span class="brand-mark" aria-hidden="true">H</span>
+      <span>
+        <span class="brand">HOPn Intake</span>
+        <span class="brand-sub">AI reads &middot; Python judges &middot; Human approves</span>
+      </span>
+    </a>
     {% if session.get('user') %}
-    <nav class="nav">
-      <a href="{{ url_for('index') }}">Documents</a>
-      <a href="{{ url_for('audit') }}">Audit Log</a>
-      <span class="nav-user">{{ session['user'] }} ({{ session['role'] }})</span>
+    <nav class="nav" aria-label="Main navigation">
+      <a class="nav-link {% if request.endpoint == 'index' %}is-active{% endif %}" href="{{ url_for('index') }}">Documents</a>
+      <a class="nav-link {% if request.endpoint == 'audit' %}is-active{% endif %}" href="{{ url_for('audit') }}">Audit</a>
+      <span class="nav-sep" aria-hidden="true"></span>
+      <span class="nav-user"><strong>{{ session['user'] }}</strong> &middot; {{ session['role'] }}</span>
       <form method="post" action="{{ url_for('logout') }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <button class="btn btn-sm" type="submit">Log out</button>
@@ -28,11 +33,13 @@
   <main class="container">
     {% with messages = get_flashed_messages(with_categories=true) %}
       {% for category, message in messages %}
-        <div class="flash flash-{{ 'error' if category == 'error' else ('success' if category == 'success' else 'info') }}">{{ message }}</div>
+        <div class="flash flash-{{ 'error' if category == 'error' else ('success' if category == 'success' else 'info') }}" role="status">{{ message }}</div>
       {% endfor %}
     {% endwith %}
 
     {% block content %}{% endblock %}
   </main>
+
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
 </body>
 </html>

@@ -331,14 +331,66 @@ def create_app(
 
     @app.after_request
     def _security_headers(response: Response) -> Response:
-        """Attach baseline browser hardening headers (no inline script/CDN allowances)."""
+        """Attach baseline browser hardening headers (same-origin script/style only, no CDNs)."""
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "same-origin"
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; img-src 'self' data:; style-src 'self'; form-action 'self'; frame-ancestors 'none'"
+            "default-src 'self'; script-src 'self'; img-src 'self' data:; style-src 'self'; form-action 'self'; frame-ancestors 'none'"
         )
         return response
+
+    _STATUS_LABELS = {
+        "PENDING_APPROVAL": "Pending",
+        "NEEDS_CLARIFICATION": "Needs Info",
+        "FLAGGED": "Flagged",
+        "APPROVED": "Approved",
+        "REJECTED": "Rejected",
+        "ON_HOLD": "On Hold",
+        "AWAITING_SUPPLIER": "Waiting",
+        "FAILED": "Failed",
+    }
+    _ACTION_LABELS = {
+        "APPROVE_FOR_PAYMENT": "Pay",
+        "ASK_SUPPLIER": "Ask Supplier",
+        "FLAG_AS_SUSPICIOUS": "Hold",
+        "REJECT": "Reject",
+    }
+    _TYPE_LABELS = {
+        "invoice": "Invoice",
+        "supplier_letter": "Bank Letter",
+        "other": "Other",
+    }
+
+    @app.template_filter("short_status")
+    def _short_status(val: str | None) -> str:
+        """Format a backend status enum as a concise human-friendly UI label."""
+        if not val:
+            return "-"
+        return _STATUS_LABELS.get(val, val.replace("_", " ").title())
+
+    @app.template_filter("short_action")
+    def _short_action(val: str | None) -> str:
+        """Format a backend action enum as a concise human-friendly UI label."""
+        if not val:
+            return "-"
+        return _ACTION_LABELS.get(val, val.replace("_", " ").title())
+
+    @app.template_filter("short_type")
+    def _short_type(val: str | None) -> str:
+        """Format a backend document type as a concise human-friendly UI label."""
+        if not val:
+            return "-"
+        return _TYPE_LABELS.get(val, val.replace("_", " ").title())
+
+    @app.template_filter("short_filename")
+    def _short_filename(val: str | None) -> str:
+        """Strip numeric prefixes, underscores, and .pdf suffix for compact display."""
+        if not val:
+            return "-"
+        stem = val[:-4] if val.lower().endswith(".pdf") else val
+        stem = re.sub(r"^\d+_", "", stem)
+        return stem.replace("_", " ").strip().title() or val
 
     def _is_rate_limited(client_ip: str, username: str) -> bool:
         """Check whether recent failed logins exceed the in-memory lockout threshold."""
@@ -424,17 +476,22 @@ def create_app(
     @app.route("/")
     @_require_login
     def index():
-        """List processed documents with status, type, and supplier filters plus summary counts."""
+        """List processed documents with status, type, supplier, overdue, and issue-date filters."""
         all_docs = list_documents(cfg.db_path)
         status_filter = (request.args.get("status") or "").strip()
         type_filter = (request.args.get("type") or "").strip()
         supplier_filter = (request.args.get("supplier") or "").strip()
+        overdue_filter = (request.args.get("overdue") or "").strip()
+        issue_date_filter = (request.args.get("issue_date") or "").strip()
 
         counts = {
             "total": len(all_docs),
             "PENDING_APPROVAL": sum(1 for d in all_docs if d["status"] == "PENDING_APPROVAL"),
             "FLAGGED": sum(1 for d in all_docs if d["status"] == "FLAGGED"),
             "NEEDS_CLARIFICATION": sum(1 for d in all_docs if d["status"] == "NEEDS_CLARIFICATION"),
+            "OVERDUE": sum(1 for d in all_docs if d.get("overdue")),
+            "APPROVED": sum(1 for d in all_docs if d["status"] == "APPROVED"),
+            "REJECTED": sum(1 for d in all_docs if d["status"] == "REJECTED"),
             "DECIDED": sum(1 for d in all_docs if d["status"] in ("APPROVED", "REJECTED", "ON_HOLD", "AWAITING_SUPPLIER")),
         }
 
@@ -446,11 +503,16 @@ def create_app(
                 continue
             if supplier_filter and (d["supplier_name"] or "").lower() != supplier_filter.lower():
                 continue
+            if overdue_filter == "1" and not d.get("overdue"):
+                continue
+            if issue_date_filter and (d.get("invoice_date_iso") or "") != issue_date_filter:
+                continue
             filtered.append(d)
 
         suppliers = sorted({d["supplier_name"] for d in all_docs if d["supplier_name"]})
         doc_types = sorted({d["document_type"] for d in all_docs if d["document_type"]})
         statuses = sorted({d["status"] for d in all_docs if d["status"]})
+        has_active_filters = bool(status_filter or type_filter or supplier_filter or overdue_filter or issue_date_filter)
 
         return render_template(
             "index.html",
@@ -462,6 +524,9 @@ def create_app(
             status_filter=status_filter,
             type_filter=type_filter,
             supplier_filter=supplier_filter,
+            overdue_filter=overdue_filter,
+            issue_date_filter=issue_date_filter,
+            has_active_filters=has_active_filters,
         )
 
     @app.route("/upload", methods=["POST"])
