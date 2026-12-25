@@ -108,12 +108,22 @@
           <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
           <div class="inline-form">
             <div>
-              <label for="override_action">Override Action</label>
-              <select id="override_action" name="action" required>
-                {% for act in override_options %}
-                  <option value="{{ act }}">{{ act }}</option>
-                {% endfor %}
-              </select>
+              <label id="lbl-override">Override Action</label>
+              <div class="cselect is-wide" data-cselect>
+                <input type="hidden" name="action" value="{{ override_options[0] if override_options else '' }}">
+                <button class="cselect-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="lbl-override">
+                  <span class="cselect-label">{{ override_options[0] if override_options else '-' }}</span>
+                  <svg class="cselect-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
+                <ul class="cselect-menu" role="listbox">
+                  {% for act in override_options %}
+                  <li class="cselect-option {% if loop.first %}is-selected{% endif %}" role="option" tabindex="-1" data-value="{{ act }}" data-label="{{ act }}" aria-selected="{{ 'true' if loop.first else 'false' }}">
+                    <span>{{ act }}</span>
+                    <svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
+                  </li>
+                  {% endfor %}
+                </ul>
+              </div>
             </div>
             <div style="flex: 1; min-width: 200px;">
               <label for="override_reason">Written Reason (required)</label>

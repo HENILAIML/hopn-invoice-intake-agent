@@ -8,13 +8,28 @@
   </div>
   <div class="toolbar-actions">
     <form class="inline-form" method="get" action="{{ url_for('reports') }}">
-      <select name="month" aria-label="Filter by month">
-        <option value="">All months</option>
-        {% for m in report.month_options %}
-          <option value="{{ m.value }}" {% if m.value == report.selected_month %}selected{% endif %}>{{ m.label }}</option>
-        {% endfor %}
-      </select>
-      <button class="btn btn-sm" type="submit">Apply</button>
+      <div class="cselect" data-cselect data-auto-submit>
+        <input type="hidden" name="month" value="{{ report.selected_month }}">
+        <button class="cselect-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-label="Filter by month">
+          <span class="cselect-label">
+            {% set chosen = report.month_options | selectattr('value', 'equalto', report.selected_month) | list %}
+            {{ chosen[0].label if chosen else 'All months' }}
+          </span>
+          <svg class="cselect-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+        <ul class="cselect-menu" role="listbox">
+          <li class="cselect-option {% if not report.selected_month %}is-selected{% endif %}" role="option" tabindex="-1" data-value="" data-label="All months" aria-selected="{{ 'true' if not report.selected_month else 'false' }}">
+            <span>All months</span>
+            <svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
+          </li>
+          {% for m in report.month_options %}
+          <li class="cselect-option {% if m.value == report.selected_month %}is-selected{% endif %}" role="option" tabindex="-1" data-value="{{ m.value }}" data-label="{{ m.label }}" aria-selected="{{ 'true' if m.value == report.selected_month else 'false' }}">
+            <span>{{ m.label }}</span>
+            <svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
+          </li>
+          {% endfor %}
+        </ul>
+      </div>
     </form>
     <a class="btn btn-primary btn-sm" href="{{ url_for('reports_export_csv') }}">Download CSV</a>
   </div>

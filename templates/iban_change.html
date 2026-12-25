@@ -34,11 +34,24 @@
       <input type="hidden" name="step" value="request">
       <div class="inline-form">
         <div>
-          <label for="channel">Trusted Contact Channel</label>
-          <select id="channel" name="channel">
-            <option value="phone">Trusted phone</option>
-            <option value="email">Trusted email</option>
-          </select>
+          <label id="lbl-channel">Trusted Contact Channel</label>
+          <div class="cselect" data-cselect>
+            <input type="hidden" name="channel" value="phone">
+            <button class="cselect-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="lbl-channel">
+              <span class="cselect-label">Trusted phone</span>
+              <svg class="cselect-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <ul class="cselect-menu" role="listbox">
+              <li class="cselect-option is-selected" role="option" tabindex="-1" data-value="phone" data-label="Trusted phone" aria-selected="true">
+                <span>Trusted phone</span>
+                <svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
+              </li>
+              <li class="cselect-option" role="option" tabindex="-1" data-value="email" data-label="Trusted email" aria-selected="false">
+                <span>Trusted email</span>
+                <svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
+              </li>
+            </ul>
+          </div>
         </div>
         <div style="flex: 1; min-width: 240px;">
           <label for="note">Out-of-Band Confirmation Note (required)</label>

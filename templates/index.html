@@ -74,36 +74,78 @@
     </div>
   </div>
 
-  <!-- Compact collapsible filters -->
+  <!-- Compact collapsible filters (custom dropdowns — zero OS blue highlight) -->
   <div id="filter-drawer" class="drawer-panel {% if has_active_filters %}is-open{% endif %}">
     <form class="filter-row" method="get" action="{{ url_for('index') }}">
       <div>
-        <label for="status">Status</label>
-        <select id="status" name="status">
-          <option value="">All</option>
-          {% for st in statuses %}
-            <option value="{{ st }}" {% if st == status_filter %}selected{% endif %}>{{ st|short_status }}</option>
-          {% endfor %}
-        </select>
+        <label id="lbl-status">Status</label>
+        <div class="cselect" data-cselect>
+          <input type="hidden" name="status" value="{{ status_filter }}">
+          <button class="cselect-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="lbl-status">
+            <span class="cselect-label">{{ (status_filter|short_status) if status_filter else 'All' }}</span>
+            <svg class="cselect-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <ul class="cselect-menu" role="listbox">
+            <li class="cselect-option {% if not status_filter %}is-selected{% endif %}" role="option" tabindex="-1" data-value="" data-label="All" aria-selected="{{ 'true' if not status_filter else 'false' }}">
+              <span>All</span>
+              <svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
+            </li>
+            {% for st in statuses %}
+            <li class="cselect-option {% if st == status_filter %}is-selected{% endif %}" role="option" tabindex="-1" data-value="{{ st }}" data-label="{{ st|short_status }}" aria-selected="{{ 'true' if st == status_filter else 'false' }}">
+              <span>{{ st|short_status }}</span>
+              <svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
+            </li>
+            {% endfor %}
+          </ul>
+        </div>
       </div>
+
       <div>
-        <label for="type">Type</label>
-        <select id="type" name="type">
-          <option value="">All</option>
-          {% for tp in doc_types %}
-            <option value="{{ tp }}" {% if tp == type_filter %}selected{% endif %}>{{ tp|short_type }}</option>
-          {% endfor %}
-        </select>
+        <label id="lbl-type">Type</label>
+        <div class="cselect" data-cselect>
+          <input type="hidden" name="type" value="{{ type_filter }}">
+          <button class="cselect-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="lbl-type">
+            <span class="cselect-label">{{ (type_filter|short_type) if type_filter else 'All' }}</span>
+            <svg class="cselect-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <ul class="cselect-menu" role="listbox">
+            <li class="cselect-option {% if not type_filter %}is-selected{% endif %}" role="option" tabindex="-1" data-value="" data-label="All" aria-selected="{{ 'true' if not type_filter else 'false' }}">
+              <span>All</span>
+              <svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
+            </li>
+            {% for tp in doc_types %}
+            <li class="cselect-option {% if tp == type_filter %}is-selected{% endif %}" role="option" tabindex="-1" data-value="{{ tp }}" data-label="{{ tp|short_type }}" aria-selected="{{ 'true' if tp == type_filter else 'false' }}">
+              <span>{{ tp|short_type }}</span>
+              <svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
+            </li>
+            {% endfor %}
+          </ul>
+        </div>
       </div>
+
       <div>
-        <label for="supplier">Supplier</label>
-        <select id="supplier" name="supplier">
-          <option value="">All</option>
-          {% for sup in suppliers %}
-            <option value="{{ sup }}" {% if sup == supplier_filter %}selected{% endif %}>{{ sup }}</option>
-          {% endfor %}
-        </select>
+        <label id="lbl-supplier">Supplier</label>
+        <div class="cselect is-wide" data-cselect>
+          <input type="hidden" name="supplier" value="{{ supplier_filter }}">
+          <button class="cselect-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="lbl-supplier">
+            <span class="cselect-label">{{ supplier_filter if supplier_filter else 'All' }}</span>
+            <svg class="cselect-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <ul class="cselect-menu" role="listbox">
+            <li class="cselect-option {% if not supplier_filter %}is-selected{% endif %}" role="option" tabindex="-1" data-value="" data-label="All" aria-selected="{{ 'true' if not supplier_filter else 'false' }}">
+              <span>All</span>
+              <svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
+            </li>
+            {% for sup in suppliers %}
+            <li class="cselect-option {% if sup == supplier_filter %}is-selected{% endif %}" role="option" tabindex="-1" data-value="{{ sup }}" data-label="{{ sup }}" aria-selected="{{ 'true' if sup == supplier_filter else 'false' }}">
+              <span>{{ sup }}</span>
+              <svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
+            </li>
+            {% endfor %}
+          </ul>
+        </div>
       </div>
+
       <div>
         <label for="issue_date">Issue Date</label>
         <input id="issue_date" name="issue_date" type="date" value="{{ issue_date_filter }}">

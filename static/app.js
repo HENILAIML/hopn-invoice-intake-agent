@@ -28,7 +28,91 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  // 3. Subtle loading state on upload form submission to prevent double-clicks
+  // 3. Custom accessible dropdowns (replaces native OS <select> to eliminate blue Windows highlight)
+  const allDropdowns = Array.from(document.querySelectorAll("[data-cselect]"));
+  const closeAllDropdowns = (except) => {
+    allDropdowns.forEach((dd) => {
+      if (dd !== except) {
+        dd.classList.remove("is-open");
+        const trig = dd.querySelector(".cselect-trigger");
+        if (trig) trig.setAttribute("aria-expanded", "false");
+      }
+    });
+  };
+
+  allDropdowns.forEach((dd) => {
+    const trigger = dd.querySelector(".cselect-trigger");
+    const menu = dd.querySelector(".cselect-menu");
+    const labelEl = dd.querySelector(".cselect-label");
+    const hiddenInput = dd.querySelector("input[type='hidden']");
+    const options = Array.from(dd.querySelectorAll(".cselect-option"));
+    if (!trigger || !menu || !labelEl || !hiddenInput) return;
+
+    const selectOption = (opt) => {
+      const val = opt.getAttribute("data-value") || "";
+      const txt = opt.getAttribute("data-label") || opt.textContent.trim();
+      hiddenInput.value = val;
+      labelEl.textContent = txt;
+      options.forEach((o) => {
+        const active = o === opt;
+        o.classList.toggle("is-selected", active);
+        o.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      closeAllDropdowns();
+      trigger.focus();
+      if (dd.hasAttribute("data-auto-submit") && dd.closest("form")) {
+        dd.closest("form").submit();
+      }
+    };
+
+    trigger.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const willOpen = !dd.classList.contains("is-open");
+      closeAllDropdowns(dd);
+      dd.classList.toggle("is-open", willOpen);
+      trigger.setAttribute("aria-expanded", willOpen ? "true" : "false");
+      if (willOpen) {
+        const selected = dd.querySelector(".cselect-option.is-selected") || options[0];
+        if (selected) selected.focus();
+      }
+    });
+
+    trigger.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp" || ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        trigger.click();
+      }
+    });
+
+    options.forEach((opt, idx) => {
+      opt.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        selectOption(opt);
+      });
+      opt.addEventListener("keydown", (ev) => {
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          options[(idx + 1) % options.length].focus();
+        } else if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          options[(idx - 1 + options.length) % options.length].focus();
+        } else if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          selectOption(opt);
+        } else if (ev.key === "Escape") {
+          closeAllDropdowns();
+          trigger.focus();
+        }
+      });
+    });
+  });
+
+  document.addEventListener("click", () => closeAllDropdowns());
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") closeAllDropdowns();
+  });
+
+  // 4. Subtle loading state on upload form submission to prevent double-clicks
   document.querySelectorAll("form[data-loading-text]").forEach((form) => {
     form.addEventListener("submit", () => {
       const btn = form.querySelector("button[type='submit']");
@@ -40,7 +124,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  // 4. Auto-dismiss flash banners smoothly on click
+  // 5. Auto-dismiss flash banners smoothly on click
   document.querySelectorAll(".flash").forEach((el) => {
     el.addEventListener("click", () => {
       el.classList.add("is-dismissed");
