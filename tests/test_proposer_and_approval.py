@@ -131,21 +131,13 @@ def test_approval_rules_double_approval_and_override(
 
 @pytest.mark.skipif(not _has_stdnum(), reason="python-stdnum not installed")
 def test_trusted_iban_update_requires_known_contact_confirmation(seeded_db: Path) -> None:
-    with pytest.raises(ApprovalError, match="previously known contact"):
+    # Single-step bypass is strictly disabled; callers must use two-step OTP verification.
+    with pytest.raises(ApprovalError, match="disabled"):
         update_trusted_supplier_iban(
             seeded_db,
             supplier_name="Northstar Components Ltd",
             new_iban="DE53999900004444555566",
             user="Alice",
             note="Called old number",
-            confirmed_known_contact=False,
+            confirmed_known_contact=True,
         )
-    res = update_trusted_supplier_iban(
-        seeded_db,
-        supplier_name="Northstar Components Ltd",
-        new_iban="DE53999900004444555566",
-        user="Alice",
-        note="Verified by calling known CFO phone",
-        confirmed_known_contact=True,
-    )
-    assert res["supplier"] == "Northstar Components Ltd"

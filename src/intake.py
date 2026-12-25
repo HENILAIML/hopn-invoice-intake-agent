@@ -15,6 +15,7 @@ class IntakeError(Exception):
 
 @dataclass(frozen=True)
 class IntakeResult:
+    """Validated PDF intake metadata; does not contain extracted text or document decisions."""
     path: Path
     filename: str
     size_bytes: int
@@ -23,6 +24,7 @@ class IntakeResult:
 
 
 def compute_sha256(data: bytes) -> str:
+    """Return the hex SHA-256 fingerprint of raw file bytes for duplicate detection."""
     return hashlib.sha256(data).hexdigest()
 
 

@@ -20,6 +20,7 @@ load_dotenv(PROJECT_ROOT / ".env", override=False)
 
 
 def _get_int_env(name: str, default: int, minimum: int = 1) -> int:
+    """Parse an integer environment variable with a lower bound; does not mutate os.environ."""
     raw = os.getenv(name, "").strip()
     if not raw:
         return default
@@ -41,6 +42,9 @@ class Settings:
     gemini_timeout_seconds: int = 60
     gemini_max_retries: int = 3
     mongodb_uri: str = field(default="", repr=False)
+    demo_otp_mode: bool = False
+    otp_ttl_seconds: int = 300
+    otp_max_attempts: int = 3
     db_path: Path = PROJECT_ROOT / "data" / "intake.db"
     outbox_dir: Path = PROJECT_ROOT / "outbox"
     hold_dir: Path = PROJECT_ROOT / "hold_list"
@@ -58,12 +62,17 @@ class Settings:
         hold_dir: Path | None = None,
         recordings_dir: Path | None = None,
     ) -> "Settings":
+        """Build Settings from environment variables; does not validate network credentials."""
+        demo_raw = os.getenv("DEMO_OTP_MODE", "").strip().lower()
         return cls(
             gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
             gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
             gemini_timeout_seconds=_get_int_env("GEMINI_TIMEOUT_SECONDS", 60, minimum=1),
             gemini_max_retries=_get_int_env("GEMINI_MAX_RETRIES", 3, minimum=1),
             mongodb_uri=os.getenv("MONGODB_URI", "").strip(),
+            demo_otp_mode=demo_raw in ("1", "true", "yes"),
+            otp_ttl_seconds=_get_int_env("OTP_TTL_SECONDS", 300, minimum=30),
+            otp_max_attempts=_get_int_env("OTP_MAX_ATTEMPTS", 3, minimum=1),
             db_path=db_path or PROJECT_ROOT / "data" / "intake.db",
             outbox_dir=outbox_dir or PROJECT_ROOT / "outbox",
             hold_dir=hold_dir or PROJECT_ROOT / "hold_list",
@@ -71,9 +80,11 @@ class Settings:
         )
 
     def has_gemini_key(self) -> bool:
+        """Return True if a non-empty GEMINI_API_KEY is loaded (does not verify validity online)."""
         return bool(self.gemini_api_key)
 
     def has_mongodb_uri(self) -> bool:
+        """Return True if a non-empty MONGODB_URI is loaded (does not open a network connection)."""
         return bool(self.mongodb_uri)
 
 

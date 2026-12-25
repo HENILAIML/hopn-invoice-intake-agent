@@ -137,6 +137,29 @@ CREATE TABLE IF NOT EXISTS audit_log (
     details_json TEXT
 );
 
+CREATE TABLE IF NOT EXISTS iban_change_challenges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    supplier_id INTEGER NOT NULL REFERENCES trusted_suppliers(id),
+    supplier_name TEXT NOT NULL,
+    old_iban_masked TEXT NOT NULL,
+    new_iban TEXT NOT NULL,
+    new_iban_masked TEXT NOT NULL,
+    contact_channel TEXT NOT NULL,
+    trusted_contact TEXT NOT NULL,
+    otp_salt TEXT NOT NULL,
+    otp_hash TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    requested_by TEXT NOT NULL,
+    verified_by TEXT,
+    note TEXT NOT NULL,
+    demo_mode INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    verified_at TEXT
+);
+
 CREATE TRIGGER IF NOT EXISTS audit_log_no_update
 BEFORE UPDATE ON audit_log
 BEGIN
@@ -157,6 +180,7 @@ def utc_now_iso() -> str:
 
 
 def connect(db_path: Path) -> sqlite3.Connection:
+    """Open SQLite with foreign keys enabled and explicit transaction control (autocommit off)."""
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
@@ -166,6 +190,7 @@ def connect(db_path: Path) -> sqlite3.Connection:
 
 
 def init_db(db_path: Path) -> None:
+    """Create tables/triggers idempotently and migrate older executions columns without data loss."""
     conn = connect(db_path)
     try:
         conn.executescript(SCHEMA_SQL)
@@ -220,6 +245,7 @@ def seed_trusted_suppliers(
 
 
 def get_trusted_suppliers(db_path: Path) -> list[dict[str, Any]]:
+    """Return all trusted supplier rows ordered by id; does not mask IBANs (used for matching)."""
     conn = connect(db_path)
     try:
         rows = conn.execute("SELECT * FROM trusted_suppliers ORDER BY id").fetchall()
@@ -276,6 +302,7 @@ def append_audit(
     execution_result: str | None = None,
     details: dict[str, Any] | None = None,
 ) -> None:
+    """Append one immutable UTC audit entry; callers must pass masked IBANs and no secrets."""
     conn.execute(
         """
         INSERT INTO audit_log (
@@ -303,6 +330,7 @@ def append_audit(
 
 
 def get_document(db_path: Path, doc_id: int) -> dict[str, Any] | None:
+    """Load one document with findings, corrections, approval, and execution; returns None if absent."""
     conn = connect(db_path)
     try:
         row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
@@ -331,6 +359,7 @@ def get_document(db_path: Path, doc_id: int) -> dict[str, Any] | None:
 
 
 def list_documents(db_path: Path) -> list[dict[str, Any]]:
+    """Return summary rows for all documents without raw extracted text or full IBANs."""
     conn = connect(db_path)
     try:
         rows = conn.execute(
@@ -349,6 +378,7 @@ def list_documents(db_path: Path) -> list[dict[str, Any]]:
 
 
 def get_audit_log(db_path: Path, document_id: int | None = None) -> list[dict[str, Any]]:
+    """Return append-only audit log rows ordered chronologically, optionally filtered by document id."""
     conn = connect(db_path)
     try:
         if document_id is not None:

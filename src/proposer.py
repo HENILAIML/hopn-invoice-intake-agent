@@ -78,6 +78,7 @@ PRIORITY_RULES: list[tuple[set[str], str, str, str]] = [
 
 @dataclass(frozen=True)
 class Proposal:
+    """Deterministic Python action proposal; cannot execute or approve anything on its own."""
     proposed_action: str
     status: str
     reason: str
@@ -86,6 +87,7 @@ class Proposal:
     overdue_days: int
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize the proposal dataclass to a plain dictionary."""
         return asdict(self)
 
 

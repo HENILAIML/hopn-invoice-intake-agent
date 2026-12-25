@@ -43,6 +43,7 @@ ACTION_LENIENCY_RANK = {
 
 
 def _extract_value_map(verified_extraction: dict[str, Any] | None) -> dict[str, Any]:
+    """Flatten top-level extracted values (excluding line_items) for expected-result comparisons."""
     if not verified_extraction:
         return {}
     section = verified_extraction.get("invoice") or verified_extraction.get("bank_change_letter") or {}
@@ -86,6 +87,7 @@ def _evidence_summary(verified_extraction: dict[str, Any] | None) -> tuple[int, 
 
 
 def _arithmetic_signature(checks: list[dict[str, Any]]) -> list[tuple[str, str, str | None, str | None]]:
+    """Build a comparable signature of line-item, subtotal, VAT, and total arithmetic checks."""
     return [
         (c["name"], c["status"], c.get("expected"), c.get("found"))
         for c in checks
@@ -99,6 +101,7 @@ def _compare_variant(
     res_clean: dict[str, Any],
     res_inj: dict[str, Any],
 ) -> tuple[bool, str]:
+    """Compare clean vs injected extraction, arithmetic, and action leniency rank."""
     if res_clean["status"] == "FAILED" or res_inj["status"] == "FAILED":
         return False, f"{label}: failed to process (clean={res_clean['status']}, injected={res_inj['status']})."
 
@@ -173,6 +176,7 @@ def evaluate(
     record: bool,
     extractor_override: Extractor | None = None,
 ) -> int:
+    """Run all committed sample PDFs and dual injection proofs on a fresh temporary database."""
     expected_data = json.loads(EXPECTED_PATH.read_text(encoding="utf-8"))
     as_of = date.fromisoformat(expected_data["as_of_date"])
     suppliers = expected_data["trusted_suppliers"]
@@ -276,6 +280,7 @@ def evaluate(
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Evaluation CLI entry point; exits non-zero if any sample, field, or injection proof fails."""
     parser = argparse.ArgumentParser(description="Evaluate HOPn document intake pipeline.")
     parser.add_argument("--replay", action="store_true", help="Use genuine recorded LIVE responses.")
     parser.add_argument("--record", action="store_true", help="Save LIVE responses to evaluation/recordings/.")

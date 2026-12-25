@@ -57,6 +57,7 @@ class ApprovalError(Exception):
 
 
 def _assert_not_blank(value: str, label: str) -> str:
+    """Reject empty or whitespace-only reviewer names, notes, or override reasons."""
     cleaned = (value or "").strip()
     if not cleaned:
         raise ApprovalError(f"{label} is required and cannot be empty.")
@@ -100,6 +101,11 @@ def _apply_decision(
     outbox_dir: Path,
     hold_dir: Path,
 ) -> dict[str, Any]:
+    """Commit one human decision atomically after re-checking state, duplicates, and IBAN match.
+
+    Refuses payment for supplier letters, non-PENDING_APPROVAL documents, unresolved
+    findings, and IBANs that still differ from trusted_suppliers. Does not authenticate --user.
+    """
     approver = _assert_not_blank(user, "Approver name (--user)")
     if action not in ALLOWED_ACTIONS:
         raise ApprovalError(f"Invalid action {action!r}. Must be one of {sorted(ALLOWED_ACTIONS)}.")
@@ -163,6 +169,23 @@ def _apply_decision(
                 raise ApprovalError(
                     f"Cannot approve for payment: confirmed duplicate of document #{dup_id}."
                 )
+
+        # Re-check IBAN against current trusted supplier record inside the same transaction.
+        # An invoice whose IBAN differs from the trusted one can NEVER be paid by a note alone.
+        if action == "APPROVE_FOR_PAYMENT" and doc["document_type"] == "invoice" and doc["verified_extraction_json"]:
+            ext_check = VerifiedExtractionResult.model_validate_json(doc["verified_extraction_json"])
+            ext_iban = normalize_iban(ext_check.invoice.iban.value) if (ext_check.invoice and ext_check.invoice.iban.value) else ""
+            if ext_iban and doc["matched_supplier_id"] is not None:
+                sup_row = conn.execute(
+                    "SELECT trusted_iban FROM trusted_suppliers WHERE id = ?",
+                    (doc["matched_supplier_id"],),
+                ).fetchone()
+                trusted_now = normalize_iban(sup_row["trusted_iban"]) if sup_row else ""
+                if not trusted_now or ext_iban != trusted_now:
+                    raise ApprovalError(
+                        "Cannot approve for payment: invoice IBAN differs from the trusted supplier IBAN. "
+                        "Complete the two-step OTP trusted-IBAN update, then run 'cli.py recheck <id>'."
+                    )
 
         if "confirmed_duplicate" in unresolved_codes and action != "REJECT":
             if decision_type != "OVERRIDE" or not (override_reason or "").strip():
@@ -310,6 +333,12 @@ def resolve_finding(
             raise ApprovalError(f"Finding #{finding_id} not found on document #{doc_id}.")
         if finding["resolved"]:
             raise ApprovalError(f"Finding #{finding_id} is already resolved.")
+        if finding["code"] == "iban_mismatch":
+            raise ApprovalError(
+                "An IBAN mismatch cannot be resolved by a note alone. "
+                "Complete the two-step OTP trusted-IBAN update (update-iban / iban-request + iban-verify), "
+                "then run 'cli.py recheck <id>'."
+            )
 
         now = utc_now_iso()
         conn.execute(
@@ -517,6 +546,122 @@ def correct_field(
         conn.close()
 
 
+def recheck_document(
+    db_path: Path,
+    doc_id: int,
+    *,
+    user: str,
+    as_of: date | None = None,
+) -> dict[str, Any]:
+    """Rerun all deterministic checks on an undecided document against current trusted records.
+
+    Preserves the original extraction and any human corrections. Appends DOCUMENT_RECHECKED
+    to audit_log. Used after a verified two-step trusted-IBAN update to clear iban_mismatch.
+    """
+    reviewer = _assert_not_blank(user, "User (--user)")
+    conn = connect(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        doc = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        if doc is None:
+            raise ApprovalError(f"Document #{doc_id} not found.")
+        if doc["status"] == "FAILED":
+            raise ApprovalError(f"Document #{doc_id} is FAILED and has no extraction to recheck.")
+        if doc["decided_action"] is not None:
+            raise ApprovalError(f"Document #{doc_id} is already decided and final.")
+        if not doc["verified_extraction_json"]:
+            raise ApprovalError(f"Document #{doc_id} has no verified extraction JSON to recheck.")
+
+        extraction = VerifiedExtractionResult.model_validate_json(doc["verified_extraction_json"])
+        trusted = [dict(r) for r in conn.execute("SELECT * FROM trusted_suppliers ORDER BY id").fetchall()]
+        earlier = get_earlier_documents_for_dup_check(conn, exclude_document_id=doc_id)
+        raw_hidden = json.loads(doc["hidden_spans_json"] or "[]")
+        hidden_spans = [
+            TextSpan(
+                text=h["text"],
+                page=h["page"],
+                bbox=h.get("bbox", [0.0, 0.0, 0.0, 0.0]),
+                hidden_reasons=tuple(h.get("reasons", ())),
+            )
+            for h in raw_hidden
+        ]
+        doc_read = DocumentReadResult(
+            pages=[],
+            visible_text_for_model=doc["visible_text"] or "",
+            hidden_spans=hidden_spans,
+            has_hidden_text=bool(hidden_spans),
+        )
+        effective_as_of = as_of or date.fromisoformat(doc["as_of_date"])
+        summary = run_all_checks(
+            sha256=doc["sha256"],
+            extraction=extraction,
+            doc_read=doc_read,
+            trusted_suppliers=trusted,
+            earlier_documents=earlier,
+            as_of=effective_as_of,
+        )
+        proposal = propose_action(extraction, summary)
+
+        conn.execute(
+            """
+            UPDATE documents
+            SET status = ?, proposed_action = ?, proposal_reason = ?, confidence = ?,
+                overdue = ?, overdue_days = ?, extracted_iban_masked = ?,
+                checks_json = ?, matched_supplier_id = ?
+            WHERE id = ?
+            """,
+            (
+                proposal.status,
+                proposal.proposed_action,
+                proposal.reason,
+                proposal.confidence,
+                int(proposal.overdue),
+                proposal.overdue_days,
+                summary.extracted_iban_masked,
+                json.dumps(summary.to_dict()),
+                summary.matched_supplier_id,
+                doc_id,
+            ),
+        )
+        conn.execute("DELETE FROM findings WHERE document_id = ?", (doc_id,))
+        for f in summary.findings:
+            conn.execute(
+                """
+                INSERT INTO findings (document_id, code, severity, category, message, evidence, related_document_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (doc_id, f.code, f.severity, f.category, f.message, f.evidence, f.related_document_id),
+            )
+        append_audit(
+            conn,
+            document_id=doc_id,
+            event_type="DOCUMENT_RECHECKED",
+            proposal=proposal.proposed_action,
+            reason=proposal.reason,
+            confidence=proposal.confidence,
+            approver_name=reviewer,
+            decision="RECHECK",
+            old_status=doc["status"],
+            new_status=proposal.status,
+            details={"finding_codes": [f.code for f in summary.findings]},
+        )
+        conn.execute("COMMIT")
+        return {
+            "document_id": doc_id,
+            "old_status": doc["status"],
+            "new_status": proposal.status,
+            "new_proposed_action": proposal.proposed_action,
+            "confidence": proposal.confidence,
+            "findings": [f.code for f in summary.findings],
+        }
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
 def update_trusted_supplier_iban(
     db_path: Path,
     *,
@@ -526,50 +671,12 @@ def update_trusted_supplier_iban(
     note: str,
     confirmed_known_contact: bool,
 ) -> dict[str, Any]:
-    """Separate human-only action to update a trusted supplier IBAN after out-of-band verification."""
-    approver = _assert_not_blank(user, "Approver (--user)")
-    clean_note = _assert_not_blank(note, "Verification note (--note)")
-    if not confirmed_known_contact:
-        raise ApprovalError(
-            "Refused: updating a trusted IBAN requires confirming via a previously known contact (--confirmed-known-contact)."
-        )
-    ok, msg = validate_iban_stdnum(new_iban)
-    if not ok:
-        raise ApprovalError(f"Refused: new IBAN is invalid ({msg}).")
+    """Disabled single-step bypass. Always raises ApprovalError.
 
-    norm_sup = normalize_supplier_name(supplier_name)
-    norm_iban = normalize_iban(new_iban)
-    conn = connect(db_path)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        sup = conn.execute(
-            "SELECT * FROM trusted_suppliers WHERE normalized_name = ?",
-            (norm_sup,),
-        ).fetchone()
-        if sup is None:
-            raise ApprovalError(f"Trusted supplier {supplier_name!r} not found.")
-        conn.execute(
-            """
-            UPDATE trusted_suppliers
-            SET trusted_iban = ?, updated_at = ?, updated_by = ?, update_note = ?
-            WHERE id = ?
-            """,
-            (norm_iban, utc_now_iso(), approver, clean_note, sup["id"]),
-        )
-        append_audit(
-            conn,
-            document_id=None,
-            event_type="TRUSTED_IBAN_UPDATED",
-            approver_name=approver,
-            decision="UPDATE_TRUSTED_IBAN",
-            override_reason=clean_note,
-            details={"supplier": sup["name"], "confirmed_known_contact": True},
-        )
-        conn.execute("COMMIT")
-        return {"supplier": sup["name"], "updated_by": approver, "note": clean_note}
-    except Exception:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
-        raise
-    finally:
-        conn.close()
+    Trusted supplier IBAN updates MUST use the two-step OTP flow in
+    src/iban_verification.py (create_iban_change_challenge + verify_iban_change_challenge).
+    """
+    raise ApprovalError(
+        "Direct single-step trusted-IBAN update is disabled to prevent bypassing verification. "
+        "Use the two-step OTP flow (cli.py update-iban, or iban-request followed by iban-verify)."
+    )

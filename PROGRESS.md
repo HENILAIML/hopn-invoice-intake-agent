@@ -4,12 +4,14 @@ Working memory for the HOPn Document Intake Agent assessment.
 
 ## Current Status
 - Date: 2026-12-26
-- Checkpoint: **Pushed to Private GitHub (`cefb684`) + Local Follow-Up Fixes Ready** — Space/NBSP thousands separator fix (`1 250,00`, `1 250.00` -> `1250.00`), bare `1.210` / `1,210` tests, and updated docs (`50 passed`). Committed locally; NOT pushed yet.
+- Checkpoint: **Two-Step OTP IBAN Verification + Docstrings + 20-Document Live Suite Complete (Local, Not Pushed)** — `55 passed`, `Missing docstrings: 0`, `DEMO_OTP_MODE` OFF by default, `iban_mismatch` note-alone blocked, `update-iban` bypass disabled.
 
 ## Done
-- [x] Tier 1 pipeline + optional Section 4a MongoDB logger + CLI + evaluation harness + 7 committed synthetic PDFs + clean & visible-injection Sample 6 variants + 10-invoice suite (`documents/test_suite_10/`).
-- [x] Applied and committed all audit fixes (`af8606f` through `cefb684`) plus space/NBSP thousands separator and bare `1,210` / `1.210` tests.
-- [x] Verified `pytest -q` (`50 passed`), `evaluate.py --replay` (`OVERALL: PASS`, `119/119` fields, `v1.1.0`), `evaluate.py` LIVE (`OVERALL: PASS`), `N01`–`N13`, and all 10 committed invoices LIVE.
+- [x] Tier 1 pipeline + optional Section 4a MongoDB logger + CLI + evaluation harness + 7 core PDFs + 2 Sample 6 variants + 10-invoice suite + 20-document suite (`documents/test_suite_20/` + `20b`).
+- [x] Implemented `src/iban_verification.py` (salted SHA-256 OTP, TTL, max attempts lockout, single-use, trusted-contact-only, `DEMO_OTP_MODE` default OFF).
+- [x] Blocked resolving `iban_mismatch` by note alone, added transaction-time trusted-IBAN re-check, disabled single-step `update_trusted_supplier_iban` bypass, added `cli.py recheck`, `iban-request`, `iban-verify`, and interactive `update-iban` confirmation screen.
+- [x] Verified AST docstring coverage: **0 missing** across `src/`, `cli.py`, and `evaluation/evaluate.py`.
+- [x] Verified `pytest -q` (`55 passed`), `evaluate.py --replay` (`OVERALL: PASS`), live 20-doc suite + OTP flow, and full Git history secret scan.
 - [x] Committed 16 secret-free live recordings (`8` from `v1.0.0` + `8` from `v1.1.0`).
 - [x] Verified IBAN masking across CLI screen outputs, findings, errors, and mock payment JSON; explained intentional storage in `trusted_suppliers`, `documents`, and verbatim `evaluation/recordings/`.
 - [x] Verified append-only `audit_log` (SQLite `UPDATE`/`DELETE` triggers block mutation) and UTC (`+00:00`) timestamps.

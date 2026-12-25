@@ -105,6 +105,7 @@ class VerifiedField(BaseModel):
 
 
 class VerifiedLineItem(BaseModel):
+    """Python-verified invoice line item; never populated directly from unverified LLM JSON."""
     model_config = ConfigDict(extra="forbid")
 
     description: VerifiedField = Field(default_factory=VerifiedField)
@@ -115,6 +116,7 @@ class VerifiedLineItem(BaseModel):
 
 
 class VerifiedInvoiceFields(BaseModel):
+    """Python-verified invoice fields including calculated bounding boxes and verification flags."""
     model_config = ConfigDict(extra="forbid")
 
     supplier_name: VerifiedField = Field(default_factory=VerifiedField)
@@ -133,6 +135,7 @@ class VerifiedInvoiceFields(BaseModel):
 
 
 class VerifiedBankChangeFields(BaseModel):
+    """Python-verified supplier bank-change letter fields; cannot mutate trusted_suppliers."""
     model_config = ConfigDict(extra="forbid")
 
     supplier_name: VerifiedField = Field(default_factory=VerifiedField)
@@ -142,6 +145,7 @@ class VerifiedBankChangeFields(BaseModel):
 
 
 class VerifiedExtractionResult(BaseModel):
+    """Top-level Python-verified extraction result; still carries no action or approval authority."""
     model_config = ConfigDict(extra="forbid")
 
     document_type: DocumentType

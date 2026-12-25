@@ -19,6 +19,7 @@ class PdfReadError(Exception):
 
 @dataclass(frozen=True)
 class TextSpan:
+    """Single text trace span from PyMuPDF with page number, bounding box, and hidden reasons."""
     text: str
     page: int  # 1-indexed
     bbox: list[float]  # [x0, y0, x1, y1]
@@ -27,6 +28,7 @@ class TextSpan:
 
 @dataclass(frozen=True)
 class PageReadResult:
+    """Separated visible text and hidden spans for a single 1-indexed PDF page."""
     page_number: int  # 1-indexed
     visible_text: str
     visible_spans: list[TextSpan] = field(default_factory=list)
@@ -35,6 +37,7 @@ class PageReadResult:
 
 @dataclass(frozen=True)
 class DocumentReadResult:
+    """Document-level text extraction output; only visible_text_for_model may be sent to Gemini."""
     pages: list[PageReadResult]
     visible_text_for_model: str
     hidden_spans: list[TextSpan]
@@ -68,6 +71,7 @@ def _is_white_or_near_white(color: object, threshold: float = 0.92) -> bool:
 
 
 def _detect_hidden_reasons(trace: dict, page_rect: fitz.Rect) -> tuple[str, ...]:
+    """Identify hidden-text indicators via PyMuPDF texttrace; does not detect opaque overlay shapes."""
     reasons: list[str] = []
     text_type = trace.get("type", 0)
     if text_type == 3:

@@ -55,6 +55,7 @@ GEMINI_MODEL=gemini-3.5-flash-lite     # default matching committed recordings; 
 GEMINI_TIMEOUT_SECONDS=60
 GEMINI_MAX_RETRIES=3
 MONGODB_URI=                           # optional Section 4a telemetry logger (leave empty to turn off)
+DEMO_OTP_MODE=false                    # default OFF; set true only for local two-step IBAN OTP demo
 ```
 
 ### 4. Run evaluation
@@ -100,9 +101,17 @@ Additional human-review commands:
   ```bash
   python cli.py retry-exec <id>
   ```
-- Update a trusted supplier IBAN after out-of-band confirmation (never triggered automatically by documents):
+- Update a trusted supplier IBAN via the **two-step OTP CLI confirmation screen** (never triggered automatically by documents; `DEMO_OTP_MODE=true` is required for local demo codes, default is **OFF**; uses only a contact already stored in `trusted_suppliers`):
   ```bash
-  python cli.py update-iban --supplier "Northstar Components Ltd" --iban <IBAN> --user "Name" --note "Confirmed by phone" --confirmed-known-contact
+  # Interactive two-step confirmation screen (uses same challenge/verify logic — no bypass):
+  python cli.py update-iban --supplier "Northstar Components Ltd" --iban <IBAN> --user "Name" --note "Confirmed by phone"
+
+  # Or explicit separate Step 1 / Step 2 commands:
+  python cli.py iban-request --supplier "Northstar Components Ltd" --iban <IBAN> --user "Name" --note "Confirmed by phone"
+  python cli.py iban-verify --challenge-id <cid> --otp <6-digit> --user "Name"
+
+  # After verified trusted-IBAN update, recheck any flagged invoice (notes alone cannot unlock iban_mismatch):
+  python cli.py recheck <doc_id> --user "Name"
   ```
 
 > **Security notice:** `--user` on the command line is **NOT authentication**. It only records a declared reviewer name in the local audit log. Any web review screen must enforce login, roles, CSRF protection (`Flask-WTF`), and HTML escaping.

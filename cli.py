@@ -18,14 +18,19 @@ from src.approval import (
     approve_document,
     correct_field,
     override_document,
+    recheck_document,
     resolve_finding,
-    update_trusted_supplier_iban,
 )
 from src.checks import mask_ibans_in_text
 from src.config import PROJECT_ROOT, Settings
 from src.db import get_audit_log, get_document, init_db, list_documents, seed_trusted_suppliers
 from src.executor import ExecutionFailedError, ExecutionRefusedError, retry_execution
 from src.extractor import GeminiExtractor, ReplayExtractor
+from src.iban_verification import (
+    IbanVerificationError,
+    create_iban_change_challenge,
+    verify_iban_change_challenge,
+)
 from src.mongo_logger import MongoRunLogger
 from src.pipeline import process_path
 
@@ -33,6 +38,7 @@ EXPECTED_FILE = PROJECT_ROOT / "documents" / "samples" / "expected_results.json"
 
 
 def _seed_if_available(db_path: Path) -> None:
+    """Initialize SQLite and idempotently seed trusted synthetic suppliers when expected_results.json exists."""
     init_db(db_path)
     if EXPECTED_FILE.exists():
         data = json.loads(EXPECTED_FILE.read_text(encoding="utf-8"))
@@ -42,12 +48,14 @@ def _seed_if_available(db_path: Path) -> None:
 
 
 def _parse_as_of(raw: str | None) -> date:
+    """Parse an ISO YYYY-MM-DD as-of date or default to local today."""
     if not raw:
         return date.today()
     return date.fromisoformat(raw)
 
 
 def _build_extractor(settings: Settings, *, replay: bool, record: bool):
+    """Instantiate ReplayExtractor or GeminiExtractor according to explicit CLI flags (no fallback)."""
     if replay:
         return ReplayExtractor(settings)
     return GeminiExtractor(
@@ -57,6 +65,7 @@ def _build_extractor(settings: Settings, *, replay: bool, record: bool):
 
 
 def cmd_process(args: argparse.Namespace) -> int:
+    """Handle 'cli.py process' sequentially for a PDF or directory; never approves or pays anything."""
     settings = Settings.from_env(db_path=Path(args.db) if args.db else None)
     _seed_if_available(settings.db_path)
     as_of = _parse_as_of(args.as_of)
@@ -90,6 +99,7 @@ def cmd_process(args: argparse.Namespace) -> int:
 
 
 def cmd_list(args: argparse.Namespace) -> int:
+    """Handle 'cli.py list' showing summary rows without raw text or full IBANs."""
     settings = Settings.from_env(db_path=Path(args.db) if args.db else None)
     init_db(settings.db_path)
     docs = list_documents(settings.db_path)
@@ -109,6 +119,7 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 def cmd_show(args: argparse.Namespace) -> int:
+    """Handle 'cli.py show' printing checks, findings, quotes, and bboxes with all IBANs masked."""
     settings = Settings.from_env(db_path=Path(args.db) if args.db else None)
     init_db(settings.db_path)
     doc = get_document(settings.db_path, args.id)
@@ -182,6 +193,7 @@ def cmd_show(args: argparse.Namespace) -> int:
 
 
 def cmd_approve(args: argparse.Namespace) -> int:
+    """Handle 'cli.py approve' for the proposed action; --user is unauthenticated."""
     settings = Settings.from_env(db_path=Path(args.db) if args.db else None)
     try:
         res = approve_document(
@@ -203,6 +215,7 @@ def cmd_approve(args: argparse.Namespace) -> int:
 
 
 def cmd_override(args: argparse.Namespace) -> int:
+    """Handle 'cli.py override' with a required written reason; refuses same-as-proposed action."""
     settings = Settings.from_env(db_path=Path(args.db) if args.db else None)
     try:
         res = override_document(
@@ -226,6 +239,7 @@ def cmd_override(args: argparse.Namespace) -> int:
 
 
 def cmd_retry_exec(args: argparse.Namespace) -> int:
+    """Handle 'cli.py retry-exec' for an existing approval whose execution previously failed."""
     settings = Settings.from_env(db_path=Path(args.db) if args.db else None)
     try:
         res = retry_execution(
@@ -242,6 +256,7 @@ def cmd_retry_exec(args: argparse.Namespace) -> int:
 
 
 def cmd_resolve(args: argparse.Namespace) -> int:
+    """Handle 'cli.py resolve-finding'; refuses resolving iban_mismatch by note alone."""
     settings = Settings.from_env(db_path=Path(args.db) if args.db else None)
     try:
         res = resolve_finding(
@@ -262,6 +277,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
 
 
 def cmd_correct(args: argparse.Namespace) -> int:
+    """Handle 'cli.py correct', keeping the original extraction beside the correction and rechecking."""
     settings = Settings.from_env(db_path=Path(args.db) if args.db else None)
     try:
         res = correct_field(
@@ -284,26 +300,150 @@ def cmd_correct(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_update_iban(args: argparse.Namespace) -> int:
+def _print_iban_confirmation_screen(ch: dict) -> None:
+    """Render the CLI two-step confirmation screen for a trusted-IBAN change challenge."""
+    print("=" * 72)
+    print("TRUSTED SUPPLIER IBAN CHANGE - TWO-STEP CONFIRMATION")
+    print("=" * 72)
+    print(f"  Challenge ID:     #{ch['challenge_id']}")
+    print(f"  Supplier:         {ch['supplier']}")
+    print(f"  Old IBAN:         {ch['old_iban_masked']}")
+    print(f"  New IBAN:         {ch['new_iban_masked']}")
+    print(f"  Trusted Contact:  {ch['trusted_contact']} ({ch['contact_channel']} from trusted directory ONLY)")
+    print(f"  Expires At (UTC): {ch['expires_at']}")
+    print(f"  Max Attempts:     {ch['max_attempts']}")
+    if ch.get("demo_mode"):
+        print("-" * 72)
+        print(f"  [DEMO_OTP_MODE=true] One-time code (local demo only): {ch['demo_otp']}")
+    print("=" * 72)
+
+
+def cmd_iban_request(args: argparse.Namespace) -> int:
+    """Handle 'cli.py iban-request' (Step 1 of two-step OTP flow; refuses when DEMO_OTP_MODE is off)."""
     settings = Settings.from_env(db_path=Path(args.db) if args.db else None)
     _seed_if_available(settings.db_path)
     try:
-        res = update_trusted_supplier_iban(
+        ch = create_iban_change_challenge(
             settings.db_path,
             supplier_name=args.supplier,
             new_iban=args.iban,
             user=args.user,
             note=args.note,
-            confirmed_known_contact=args.confirmed_known_contact,
+            demo_otp_mode=settings.demo_otp_mode,
+            ttl_seconds=settings.otp_ttl_seconds,
+            max_attempts=settings.otp_max_attempts,
+            channel=args.channel,
+        )
+    except IbanVerificationError as exc:
+        print(f"REFUSED: {mask_ibans_in_text(str(exc))}", file=sys.stderr)
+        return 1
+    _print_iban_confirmation_screen(ch)
+    print(f"Next step: python cli.py iban-verify --challenge-id {ch['challenge_id']} --otp <6-digit> --user \"{args.user}\"")
+    return 0
+
+
+def cmd_iban_verify(args: argparse.Namespace) -> int:
+    """Handle 'cli.py iban-verify' (Step 2 of two-step OTP flow; enforces TTL and lockout)."""
+    settings = Settings.from_env(db_path=Path(args.db) if args.db else None)
+    init_db(settings.db_path)
+    try:
+        res = verify_iban_change_challenge(
+            settings.db_path,
+            challenge_id=args.challenge_id,
+            otp=args.otp,
+            user=args.user,
+        )
+    except IbanVerificationError as exc:
+        print(f"REFUSED: {mask_ibans_in_text(str(exc))}", file=sys.stderr)
+        return 1
+    print(
+        f"VERIFIED: Updated trusted IBAN for {res['supplier']} "
+        f"({res['old_iban_masked']} -> {res['new_iban_masked']}) "
+        f"by {res['verified_by']} at {res['verified_at']}"
+    )
+    print("Run 'python cli.py recheck <doc_id> --user \"Name\"' to recheck any flagged invoice.")
+    return 0
+
+
+def cmd_update_iban(args: argparse.Namespace) -> int:
+    """Two-step CLI confirmation flow; uses the exact same challenge/verify functions (no bypass)."""
+    settings = Settings.from_env(db_path=Path(args.db) if args.db else None)
+    _seed_if_available(settings.db_path)
+    try:
+        ch = create_iban_change_challenge(
+            settings.db_path,
+            supplier_name=args.supplier,
+            new_iban=args.iban,
+            user=args.user,
+            note=args.note,
+            demo_otp_mode=settings.demo_otp_mode,
+            ttl_seconds=settings.otp_ttl_seconds,
+            max_attempts=settings.otp_max_attempts,
+            channel=args.channel,
+        )
+    except IbanVerificationError as exc:
+        print(f"REFUSED: {mask_ibans_in_text(str(exc))}", file=sys.stderr)
+        return 1
+
+    _print_iban_confirmation_screen(ch)
+    if args.otp is not None:
+        otp_input = args.otp
+    elif sys.stdin.isatty():
+        otp_input = input("Enter 6-digit OTP to confirm trusted IBAN change (or blank to cancel): ").strip()
+    else:
+        print(
+            f"Challenge #{ch['challenge_id']} created and waiting for OTP verification. "
+            f"Run: python cli.py iban-verify --challenge-id {ch['challenge_id']} --otp <6-digit> --user \"{args.user}\"",
+            file=sys.stderr,
+        )
+        return 1
+
+    if not otp_input:
+        print("CANCELLED: No OTP entered. Trusted IBAN was NOT changed.", file=sys.stderr)
+        return 1
+
+    try:
+        res = verify_iban_change_challenge(
+            settings.db_path,
+            challenge_id=ch["challenge_id"],
+            otp=otp_input,
+            user=args.user,
+        )
+    except IbanVerificationError as exc:
+        print(f"REFUSED: {mask_ibans_in_text(str(exc))}", file=sys.stderr)
+        return 1
+    print(
+        f"VERIFIED: Updated trusted IBAN for {res['supplier']} "
+        f"({res['old_iban_masked']} -> {res['new_iban_masked']}) "
+        f"by {res['verified_by']} at {res['verified_at']}"
+    )
+    print("Run 'python cli.py recheck <doc_id> --user \"Name\"' to recheck any flagged invoice.")
+    return 0
+
+
+def cmd_recheck(args: argparse.Namespace) -> int:
+    """Handle 'cli.py recheck' to rerun deterministic checks after a verified trusted-IBAN change."""
+    settings = Settings.from_env(db_path=Path(args.db) if args.db else None)
+    try:
+        res = recheck_document(
+            settings.db_path,
+            args.id,
+            user=args.user,
+            as_of=_parse_as_of(args.as_of) if args.as_of else None,
         )
     except ApprovalError as exc:
         print(f"REFUSED: {mask_ibans_in_text(str(exc))}", file=sys.stderr)
         return 1
-    print(f"Updated trusted IBAN for {res['supplier']} by {res['updated_by']} (note: {mask_ibans_in_text(res['note'])})")
+    print(
+        f"Rechecked document #{res['document_id']}: {res['old_status']} -> {res['new_status']} "
+        f"| Proposed: {res['new_proposed_action']} | Confidence: {res['confidence']} "
+        f"| Findings: {res['findings']}"
+    )
     return 0
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
+    """Handle 'cli.py audit' printing immutable UTC audit entries with IBANs masked."""
     settings = Settings.from_env(db_path=Path(args.db) if args.db else None)
     init_db(settings.db_path)
     entries = get_audit_log(settings.db_path, document_id=args.doc)
@@ -324,6 +464,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """Construct the argparse CLI definition for all supported human-review commands."""
     parser = argparse.ArgumentParser(
         description="HOPn Document Intake Agent (AI reads. Python judges. A human approves.)"
     )
@@ -376,13 +517,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_cor.add_argument("--as-of")
     p_cor.set_defaults(func=cmd_correct)
 
-    p_iban = sub.add_parser("update-iban", help="Update a trusted supplier IBAN after out-of-band confirmation.")
+    p_iban = sub.add_parser("update-iban", help="Update a trusted supplier IBAN via the two-step OTP confirmation screen.")
     p_iban.add_argument("--supplier", required=True)
     p_iban.add_argument("--iban", required=True)
     p_iban.add_argument("--user", required=True)
     p_iban.add_argument("--note", required=True)
-    p_iban.add_argument("--confirmed-known-contact", action="store_true")
+    p_iban.add_argument("--channel", choices=["phone", "email"], help="Trusted contact channel to use.")
+    p_iban.add_argument("--otp", help="Optional OTP for non-interactive two-step completion.")
     p_iban.set_defaults(func=cmd_update_iban)
+
+    p_ireq = sub.add_parser("iban-request", help="Step 1: Create an OTP challenge for a trusted IBAN change.")
+    p_ireq.add_argument("--supplier", required=True)
+    p_ireq.add_argument("--iban", required=True)
+    p_ireq.add_argument("--user", required=True)
+    p_ireq.add_argument("--note", required=True)
+    p_ireq.add_argument("--channel", choices=["phone", "email"], help="Trusted contact channel to use.")
+    p_ireq.set_defaults(func=cmd_iban_request)
+
+    p_iver = sub.add_parser("iban-verify", help="Step 2: Verify an OTP challenge and apply the trusted IBAN change.")
+    p_iver.add_argument("--challenge-id", type=int, required=True)
+    p_iver.add_argument("--otp", required=True)
+    p_iver.add_argument("--user", required=True)
+    p_iver.set_defaults(func=cmd_iban_verify)
+
+    p_rch = sub.add_parser("recheck", help="Rerun checks on an undecided document against current trusted records.")
+    p_rch.add_argument("id", type=int)
+    p_rch.add_argument("--user", required=True)
+    p_rch.add_argument("--as-of")
+    p_rch.set_defaults(func=cmd_recheck)
 
     p_aud = sub.add_parser("audit", help="Display append-only audit log.")
     p_aud.add_argument("--doc", type=int, help="Optional document ID filter.")
@@ -392,6 +554,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entry point; returns 0 on success and non-zero on validation, refusal, or processing errors."""
     parser = build_parser()
     args = parser.parse_args(argv)
     return args.func(args)

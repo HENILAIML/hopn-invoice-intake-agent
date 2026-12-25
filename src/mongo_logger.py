@@ -29,6 +29,7 @@ class MongoRunLogger:
         db_name: str = "hopn_intake",
         collection_name: str = "processing_runs",
     ) -> None:
+        """Configure optional append-only MongoDB logger; disabled when MONGODB_URI is empty."""
         self.settings = settings
         self.enabled = bool(settings.has_mongodb_uri()) or client is not None
         self.db_name = db_name
@@ -36,6 +37,7 @@ class MongoRunLogger:
         self._client = client
 
     def _get_client(self) -> object:
+        """Lazily create a short-timeout MongoClient; never raises on init without network use."""
         if self._client is not None:
             return self._client
         import pymongo

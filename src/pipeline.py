@@ -57,6 +57,7 @@ def process_document(
     errors: list[str] = []
 
     def _record_failed(err_msg: str) -> dict[str, Any]:
+        """Persist a redacted FAILED document row, append audit entry, and notify optional Mongo logger."""
         safe_msg = redact_secrets(err_msg, cfg)
         errors.append(safe_msg)
         elapsed_ms = int((time.monotonic() - started) * 1000)

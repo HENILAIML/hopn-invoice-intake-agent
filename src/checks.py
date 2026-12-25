@@ -81,6 +81,7 @@ _EXCLUDED_TOTAL_LINE_RE = re.compile(
 
 @dataclass(frozen=True)
 class CheckResult:
+    """Result of one deterministic check (PASSED, FAILED, or NOT_RUN — never PASSED when skipped)."""
     name: str
     status: CheckStatus
     expected: str | None = None
@@ -89,11 +90,13 @@ class CheckResult:
     detail: str = ""
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize the CheckResult to a plain dictionary."""
         return asdict(self)
 
 
 @dataclass(frozen=True)
 class Finding:
+    """Human-facing issue discovered by deterministic checks; evidence is masked for IBANs."""
     code: str
     severity: str  # "critical", "high", "medium", "low"
     category: str
@@ -102,11 +105,13 @@ class Finding:
     related_document_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize the Finding to a plain dictionary."""
         return asdict(self)
 
 
 @dataclass
 class ChecksSummary:
+    """Aggregated deterministic check results, findings, overdue metadata, and masked supplier match."""
     checks: list[CheckResult] = field(default_factory=list)
     findings: list[Finding] = field(default_factory=list)
     overdue: bool = False
@@ -118,6 +123,7 @@ class ChecksSummary:
     extracted_iban_masked: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize the ChecksSummary to a JSON-ready dictionary."""
         return {
             "checks": [c.to_dict() for c in self.checks],
             "findings": [f.to_dict() for f in self.findings],
@@ -132,6 +138,7 @@ class ChecksSummary:
 
 
 def round_money(value: Decimal) -> Decimal:
+    """Quantize a Decimal monetary value to 2 decimal places using ROUND_HALF_UP."""
     return value.quantize(TWO_DP, rounding=ROUND_HALF_UP)
 
 
@@ -215,6 +222,7 @@ def normalize_invoice_number(inv_num: str | None) -> str:
 
 
 def normalize_iban(iban: str | None) -> str:
+    """Strip whitespace and uppercase an IBAN for comparison only (not for masking or display)."""
     if not iban:
         return ""
     return re.sub(r"\s+", "", iban).upper()
@@ -239,6 +247,7 @@ def mask_ibans_in_text(text: str | None) -> str:
         return text or ""
 
     def _repl(match: re.Match[str]) -> str:
+        """Replace a matched IBAN-shaped token with its masked form when length and digit count match."""
         candidate = match.group(1)
         compact = re.sub(r"\s+", "", candidate)
         # Only mask realistic IBAN lengths (15..34 chars) containing at least 8 digits.
@@ -276,6 +285,10 @@ def _check_arithmetic(
     doc_read: DocumentReadResult,
     summary: ChecksSummary,
 ) -> None:
+    """Verify line totals, subtotal, post-discount proportional VAT, total equation, and conflicting totals.
+
+    Does not parse line-specific discount attribution or conditional early-payment prose.
+    """
     inv = extraction.invoice
     if inv is None:
         return
@@ -643,6 +656,10 @@ def _check_duplicates(
     earlier_documents: list[dict[str, Any]],
     summary: ChecksSummary,
 ) -> None:
+    """Detect exact fingerprint, confirmed normalized supplier+number, and possible duplicates.
+
+    Compares against all earlier non-FAILED documents including REJECTED ones.
+    """
     if not earlier_documents:
         summary.checks.append(
             CheckResult(name="duplicate_check", status="PASSED", detail="No earlier documents to conflict with.")
@@ -772,6 +789,7 @@ def _check_iban_and_supplier(
     trusted_suppliers: list[dict[str, Any]],
     summary: ChecksSummary,
 ) -> None:
+    """Validate IBAN check digits and compare against trusted_suppliers; never modifies trusted records."""
     if extraction.document_type == "supplier_letter" and extraction.bank_change_letter is not None:
         letter = extraction.bank_change_letter
         sup_name = letter.supplier_name.value
@@ -967,6 +985,7 @@ def _check_iban_and_supplier(
 
 
 def _find_trusted_supplier(name: str | None, trusted_suppliers: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Match an extracted supplier name against trusted_suppliers after legal-suffix normalization."""
     target = normalize_supplier_name(name)
     if not target:
         return None
@@ -981,6 +1000,7 @@ def _check_dates(
     as_of: date,
     summary: ChecksSummary,
 ) -> None:
+    """Flag future invoice dates and inverted date order; record overdue strictly as a non-blocking label."""
     if extraction.document_type != "invoice" or extraction.invoice is None:
         return
     inv = extraction.invoice
@@ -1087,6 +1107,7 @@ def _check_dates(
 
 
 def _check_suspicious_text(doc_read: DocumentReadResult, summary: ChecksSummary) -> None:
+    """Flag hidden PDF spans and known prompt-injection phrases; detection is incomplete defense-in-depth."""
     if doc_read.has_hidden_text:
         sample = doc_read.hidden_spans[0]
         reasons = ", ".join(sample.hidden_reasons)
@@ -1152,6 +1173,7 @@ def _check_suspicious_text(doc_read: DocumentReadResult, summary: ChecksSummary)
 
 
 def _check_required_and_evidence(extraction: VerifiedExtractionResult, summary: ChecksSummary) -> None:
+    """Create review findings for unknown doc types or missing/uncertain/unverified required fields."""
     if extraction.document_type == "other":
         summary.findings.append(
             Finding(

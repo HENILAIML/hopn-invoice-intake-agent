@@ -1,0 +1,342 @@
+"""Two-step OTP verification for updating a trusted supplier IBAN.
+
+What it does:
+- Validates a proposed new IBAN (python-stdnum + ISO 13616 check digits 02..98).
+- Looks up ONLY a previously stored contact (phone or email) from trusted_suppliers.
+- Generates a cryptographically random 6-digit OTP, stores ONLY a salted SHA-256 hash,
+  enforces expiry (TTL) and maximum failed attempts, and updates trusted_suppliers
+  atomically only once the OTP matches in constant time.
+- Supports demo OTP delivery ONLY when DEMO_OTP_MODE is explicitly enabled (default OFF).
+
+What it does NOT do:
+- Does NOT send real SMS, voice calls, or emails (production must integrate a real provider).
+- Does NOT accept any contact address taken from an invoice or bank-change letter.
+- Does NOT store plaintext OTPs or log full IBANs in audit_log.
+
+Important safety limits:
+- In DEMO_OTP_MODE, the demo code is returned to the local caller solely for testing/demo.
+- Real authentication of the CLI reviewer name (--user) is NOT performed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import secrets
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from src.checks import mask_iban, normalize_iban, normalize_supplier_name, validate_iban_stdnum
+from src.db import append_audit, connect, utc_now_iso
+
+
+class IbanVerificationError(Exception):
+    """Raised when a two-step trusted-IBAN verification request or OTP check fails."""
+
+
+def _hash_otp(salt: str, otp: str) -> str:
+    """Compute SHA-256 over salt:otp so plaintext OTP codes are never persisted."""
+    return hashlib.sha256(f"{salt}:{otp}".encode("utf-8")).hexdigest()
+
+
+def _require_non_empty(value: str, label: str) -> str:
+    """Reject blank or whitespace-only user inputs."""
+    cleaned = (value or "").strip()
+    if not cleaned:
+        raise IbanVerificationError(f"{label} is required and cannot be empty.")
+    return cleaned
+
+
+def _pick_trusted_contact(sup_row: Any, preferred_channel: str | None = None) -> tuple[str, str]:
+    """Select ONLY a contact already stored in trusted_suppliers (never from a document).
+
+    Raises IbanVerificationError if no trusted contact exists for the requested channel
+    or for the supplier at all.
+    """
+    phone = (sup_row["phone"] or "").strip()
+    email = (sup_row["email"] or "").strip()
+
+    if preferred_channel is not None:
+        ch = preferred_channel.strip().lower()
+        if ch == "phone":
+            if not phone:
+                raise IbanVerificationError(
+                    f"No trusted phone contact is stored for {sup_row['name']}."
+                )
+            return "phone", phone
+        if ch == "email":
+            if not email:
+                raise IbanVerificationError(
+                    f"No trusted email contact is stored for {sup_row['name']}."
+                )
+            return "email", email
+        raise IbanVerificationError(f"Unsupported contact channel {preferred_channel!r}; use 'phone' or 'email'.")
+
+    if phone:
+        return "phone", phone
+    if email:
+        return "email", email
+    raise IbanVerificationError(
+        f"No trusted contact (phone or email) is stored for {sup_row['name']}. "
+        "Cannot perform two-step IBAN verification without a previously known contact."
+    )
+
+
+def create_iban_change_challenge(
+    db_path: Path,
+    *,
+    supplier_name: str,
+    new_iban: str,
+    user: str,
+    note: str,
+    demo_otp_mode: bool = False,
+    ttl_seconds: int = 300,
+    max_attempts: int = 3,
+    channel: str | None = None,
+) -> dict[str, Any]:
+    """Step 1: Create a pending OTP challenge to change a trusted supplier's IBAN.
+
+    Does NOT update trusted_suppliers. Refuses if DEMO_OTP_MODE is off because no real
+    SMS/email delivery provider is configured in this local assessment app.
+    """
+    requester = _require_non_empty(user, "Requester name (--user)")
+    clean_note = _require_non_empty(note, "Verification note (--note)")
+
+    if not demo_otp_mode:
+        raise IbanVerificationError(
+            "Demo OTP mode is OFF (default). Set DEMO_OTP_MODE=true explicitly to run the "
+            "local demo confirmation flow, or integrate a real out-of-band OTP provider."
+        )
+
+    ok, msg = validate_iban_stdnum(new_iban)
+    if not ok:
+        raise IbanVerificationError(f"Refused: new IBAN is invalid ({msg}).")
+
+    norm_sup = normalize_supplier_name(supplier_name)
+    norm_new = normalize_iban(new_iban)
+    new_masked = mask_iban(norm_new)
+
+    now_dt = datetime.now(timezone.utc)
+    expires_dt = now_dt + timedelta(seconds=ttl_seconds)
+    # Use CSPRNG (secrets) rather than random for OTP generation.
+    otp_code = f"{secrets.randbelow(1_000_000):06d}"
+    salt = secrets.token_hex(16)
+    otp_hash = _hash_otp(salt, otp_code)
+
+    conn = connect(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        sup = conn.execute(
+            "SELECT * FROM trusted_suppliers WHERE normalized_name = ?",
+            (norm_sup,),
+        ).fetchone()
+        if sup is None:
+            raise IbanVerificationError(f"Trusted supplier {supplier_name!r} not found.")
+
+        contact_channel, trusted_contact = _pick_trusted_contact(sup, preferred_channel=channel)
+        old_masked = mask_iban(sup["trusted_iban"]) if sup["trusted_iban"] else "(none)"
+
+        cur = conn.execute(
+            """
+            INSERT INTO iban_change_challenges (
+                supplier_id, supplier_name, old_iban_masked, new_iban, new_iban_masked,
+                contact_channel, trusted_contact, otp_salt, otp_hash, attempts, max_attempts,
+                status, requested_by, note, demo_mode, created_at, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'PENDING', ?, ?, 1, ?, ?)
+            """,
+            (
+                sup["id"],
+                sup["name"],
+                old_masked,
+                norm_new,
+                new_masked,
+                contact_channel,
+                trusted_contact,
+                salt,
+                otp_hash,
+                max_attempts,
+                requester,
+                clean_note,
+                now_dt.isoformat(),
+                expires_dt.isoformat(),
+            ),
+        )
+        challenge_id = int(cur.lastrowid)
+
+        append_audit(
+            conn,
+            document_id=None,
+            event_type="IBAN_OTP_CHALLENGE_CREATED",
+            approver_name=requester,
+            decision="REQUEST_IBAN_CHANGE",
+            override_reason=clean_note,
+            details={
+                "challenge_id": challenge_id,
+                "supplier": sup["name"],
+                "old_iban_masked": old_masked,
+                "new_iban_masked": new_masked,
+                "contact_channel": contact_channel,
+                "expires_at": expires_dt.isoformat(),
+                "demo_mode": True,
+            },
+        )
+        conn.execute("COMMIT")
+        return {
+            "challenge_id": challenge_id,
+            "supplier": sup["name"],
+            "old_iban_masked": old_masked,
+            "new_iban_masked": new_masked,
+            "contact_channel": contact_channel,
+            "trusted_contact": trusted_contact,
+            "expires_at": expires_dt.isoformat(),
+            "max_attempts": max_attempts,
+            "demo_mode": True,
+            "demo_otp": otp_code,
+        }
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def verify_iban_change_challenge(
+    db_path: Path,
+    *,
+    challenge_id: int,
+    otp: str,
+    user: str,
+) -> dict[str, Any]:
+    """Step 2: Verify an OTP challenge and atomically update trusted_suppliers.trusted_iban.
+
+    Enforces single-use status, TTL expiry, max attempt lockout, and constant-time hash
+    comparison. Never logs the plaintext OTP or full IBAN.
+    """
+    verifier = _require_non_empty(user, "Verifier name (--user)")
+    submitted_otp = (otp or "").strip()
+
+    conn = connect(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        ch = conn.execute(
+            "SELECT * FROM iban_change_challenges WHERE id = ?",
+            (challenge_id,),
+        ).fetchone()
+        if ch is None:
+            raise IbanVerificationError(f"IBAN verification challenge #{challenge_id} not found.")
+
+        if ch["status"] != "PENDING":
+            raise IbanVerificationError(
+                f"Challenge #{challenge_id} is no longer active (status={ch['status']})."
+            )
+
+        now_dt = datetime.now(timezone.utc)
+        expires_dt = datetime.fromisoformat(ch["expires_at"])
+        if now_dt > expires_dt:
+            conn.execute(
+                "UPDATE iban_change_challenges SET status = 'EXPIRED' WHERE id = ?",
+                (challenge_id,),
+            )
+            append_audit(
+                conn,
+                document_id=None,
+                event_type="IBAN_OTP_EXPIRED",
+                approver_name=verifier,
+                decision="OTP_EXPIRED",
+                details={"challenge_id": challenge_id, "supplier": ch["supplier_name"]},
+            )
+            conn.execute("COMMIT")
+            raise IbanVerificationError(
+                f"Challenge #{challenge_id} expired at {ch['expires_at']}. Request a new OTP."
+            )
+
+        candidate_hash = _hash_otp(ch["otp_salt"], submitted_otp)
+        # Constant-time comparison avoids timing side channels on OTP checks.
+        if not hmac.compare_digest(candidate_hash, ch["otp_hash"]):
+            new_attempts = int(ch["attempts"]) + 1
+            remaining = max(0, int(ch["max_attempts"]) - new_attempts)
+            if new_attempts >= int(ch["max_attempts"]):
+                conn.execute(
+                    "UPDATE iban_change_challenges SET attempts = ?, status = 'LOCKED' WHERE id = ?",
+                    (new_attempts, challenge_id),
+                )
+                append_audit(
+                    conn,
+                    document_id=None,
+                    event_type="IBAN_OTP_LOCKED",
+                    approver_name=verifier,
+                    decision="OTP_LOCKED",
+                    details={"challenge_id": challenge_id, "supplier": ch["supplier_name"], "attempts": new_attempts},
+                )
+                conn.execute("COMMIT")
+                raise IbanVerificationError(
+                    f"Invalid OTP. Challenge #{challenge_id} is now LOCKED after {new_attempts} failed attempt(s)."
+                )
+            conn.execute(
+                "UPDATE iban_change_challenges SET attempts = ? WHERE id = ?",
+                (new_attempts, challenge_id),
+            )
+            append_audit(
+                conn,
+                document_id=None,
+                event_type="IBAN_OTP_FAILED",
+                approver_name=verifier,
+                decision="OTP_INVALID",
+                details={"challenge_id": challenge_id, "supplier": ch["supplier_name"], "remaining_attempts": remaining},
+            )
+            conn.execute("COMMIT")
+            raise IbanVerificationError(
+                f"Invalid OTP for challenge #{challenge_id}. {remaining} attempt(s) remaining."
+            )
+
+        # OTP verified: atomically consume challenge and update trusted supplier record.
+        now_iso = utc_now_iso()
+        conn.execute(
+            """
+            UPDATE iban_change_challenges
+            SET status = 'VERIFIED', verified_by = ?, verified_at = ?, attempts = attempts + 1
+            WHERE id = ?
+            """,
+            (verifier, now_iso, challenge_id),
+        )
+        conn.execute(
+            """
+            UPDATE trusted_suppliers
+            SET trusted_iban = ?, updated_at = ?, updated_by = ?, update_note = ?
+            WHERE id = ?
+            """,
+            (ch["new_iban"], now_iso, verifier, f"OTP challenge #{challenge_id}: {ch['note']}", ch["supplier_id"]),
+        )
+        append_audit(
+            conn,
+            document_id=None,
+            event_type="TRUSTED_IBAN_UPDATED",
+            approver_name=verifier,
+            decision="UPDATE_TRUSTED_IBAN",
+            override_reason=ch["note"],
+            details={
+                "challenge_id": challenge_id,
+                "supplier": ch["supplier_name"],
+                "old_iban_masked": ch["old_iban_masked"],
+                "new_iban_masked": ch["new_iban_masked"],
+                "contact_channel": ch["contact_channel"],
+                "otp_verified": True,
+            },
+        )
+        conn.execute("COMMIT")
+        return {
+            "challenge_id": challenge_id,
+            "supplier": ch["supplier_name"],
+            "old_iban_masked": ch["old_iban_masked"],
+            "new_iban_masked": ch["new_iban_masked"],
+            "verified_by": verifier,
+            "verified_at": now_iso,
+        }
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()

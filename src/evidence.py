@@ -40,6 +40,7 @@ def normalize_for_match(text: str) -> str:
 
 
 def _compact_alnum(text: str) -> str:
+    """Strip non-alphanumeric characters on a normalized copy (for IBAN comparison)."""
     return re.sub(r"[^a-z0-9]", "", normalize_for_match(text).lower())
 
 
@@ -153,6 +154,10 @@ def _verify_field(
     pages_by_num: dict[int, PageReadResult],
     fitz_doc: fitz.Document | None,
 ) -> VerifiedField:
+    """Verify one quote against visible text on the stated page and compute bbox.
+
+    Keeps the extracted value even when unverified; does not prove semantic slot accuracy.
+    """
     if raw.value is None:
         return VerifiedField(
             value=None,
@@ -250,6 +255,7 @@ def _verify_line_item(
     pages_by_num: dict[int, PageReadResult],
     fitz_doc: fitz.Document | None,
 ) -> VerifiedLineItem:
+    """Verify every extracted field inside one invoice line item independently."""
     return VerifiedLineItem(
         description=_verify_field("description", raw.description, pages_by_num, fitz_doc),
         quantity=_verify_field("quantity", raw.quantity, pages_by_num, fitz_doc),
@@ -264,6 +270,7 @@ def _verify_invoice(
     pages_by_num: dict[int, PageReadResult],
     fitz_doc: fitz.Document | None,
 ) -> VerifiedInvoiceFields:
+    """Verify all invoice header, totals, bank, and line-item fields on visible text only."""
     return VerifiedInvoiceFields(
         supplier_name=_verify_field("supplier_name", raw.supplier_name, pages_by_num, fitz_doc),
         invoice_number=_verify_field("invoice_number", raw.invoice_number, pages_by_num, fitz_doc),
@@ -286,6 +293,7 @@ def _verify_bank_change(
     pages_by_num: dict[int, PageReadResult],
     fitz_doc: fitz.Document | None,
 ) -> VerifiedBankChangeFields:
+    """Verify all extracted bank-change letter fields; never updates trusted_suppliers."""
     return VerifiedBankChangeFields(
         supplier_name=_verify_field("supplier_name", raw.supplier_name, pages_by_num, fitz_doc),
         new_iban=_verify_field("new_iban", raw.new_iban, pages_by_num, fitz_doc),
