@@ -6,18 +6,10 @@ import re
 from datetime import date
 from pathlib import Path
 
-from werkzeug.security import generate_password_hash
-
 from src.checks import parse_date_strict
 from src.config import Settings
 from src.db import connect, init_db, seed_trusted_suppliers
 from web_app import create_app
-
-
-def _login(client, username: str, password: str) -> None:
-    html = client.get("/login").get_data(as_text=True)
-    tok = re.search(r'name="csrf_token"\s+value="([^"]+)"', html).group(1)
-    client.post("/login", data={"csrf_token": tok, "username": username, "password": password})
 
 
 def test_impossible_date_returns_none_never_crashes() -> None:
@@ -60,12 +52,10 @@ def test_due_date_labels_sorting_and_matching_counts(tmp_path: Path) -> None:
 
     app = create_app(
         settings=Settings(db_path=db, outbox_dir=tmp_path / "outbox", hold_dir=tmp_path / "hold", mongodb_uri=""),
-        users={"alice": {"password_hash": generate_password_hash("pw"), "role": "approver"}},
         secret_key="due-key",
     )
     app.config["TESTING"] = True
     c = app.test_client()
-    _login(c, "alice", "pw")
 
     home = c.get("/").get_data(as_text=True)
     # Plain-English due date labels + urgency CSS classes

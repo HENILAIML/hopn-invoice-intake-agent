@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -48,6 +49,30 @@ def _require_non_empty(value: str, label: str) -> str:
     return cleaned
 
 
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _validate_email_opt(raw: str | None) -> str | None:
+    """Return stripped email if provided and structurally valid; None if blank."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    if not _EMAIL_RE.fullmatch(cleaned):
+        raise IbanVerificationError(f"Invalid email address: {cleaned!r}.")
+    return cleaned
+
+
+def _validate_phone_opt(raw: str | None) -> str | None:
+    """Return stripped phone if provided and contains at least 6 digits; None if blank."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    digits = sum(ch.isdigit() for ch in cleaned)
+    if digits < 6:
+        raise IbanVerificationError(f"Invalid phone number: {cleaned!r} (enter at least 6 digits).")
+    return cleaned
+
+
 def _pick_trusted_contact(sup_row: Any, preferred_channel: str | None = None) -> tuple[str, str]:
     """Select ONLY a contact already stored in trusted_suppliers (never from a document).
 
@@ -59,6 +84,16 @@ def _pick_trusted_contact(sup_row: Any, preferred_channel: str | None = None) ->
 
     if preferred_channel is not None:
         ch = preferred_channel.strip().lower()
+        if ch == "both":
+            if phone and email:
+                return "both", f"{phone} / {email}"
+            if phone:
+                return "phone", phone
+            if email:
+                return "email", email
+            raise IbanVerificationError(
+                f"No trusted phone or email contact is stored for {sup_row['name']}."
+            )
         if ch == "phone":
             if not phone:
                 raise IbanVerificationError(
@@ -71,7 +106,7 @@ def _pick_trusted_contact(sup_row: Any, preferred_channel: str | None = None) ->
                     f"No trusted email contact is stored for {sup_row['name']}."
                 )
             return "email", email
-        raise IbanVerificationError(f"Unsupported contact channel {preferred_channel!r}; use 'phone' or 'email'.")
+        raise IbanVerificationError(f"Unsupported contact channel {preferred_channel!r}; use 'phone', 'email', or 'both'.")
 
     if phone:
         return "phone", phone
@@ -94,14 +129,20 @@ def create_iban_change_challenge(
     ttl_seconds: int = 300,
     max_attempts: int = 3,
     channel: str | None = None,
+    email: str | None = None,
+    phone: str | None = None,
 ) -> dict[str, Any]:
     """Step 1: Create a pending OTP challenge to change a trusted supplier's IBAN.
 
-    Does NOT update trusted_suppliers. Refuses if DEMO_OTP_MODE is off because no real
-    SMS/email delivery provider is configured in this local assessment app.
+    Accepts optional email and phone inputs for the OTP verification step; when omitted,
+    falls back strictly to the supplier's stored trusted contact. Does NOT update
+    trusted_suppliers until Step 2 verifies the 6-digit OTP. Refuses if DEMO_OTP_MODE is
+    off because no real SMS/email delivery provider is configured in this local app.
     """
     requester = _require_non_empty(user, "Requester name (--user)")
     clean_note = _require_non_empty(note, "Verification note (--note)")
+    clean_email = _validate_email_opt(email)
+    clean_phone = _validate_phone_opt(phone)
 
     if not demo_otp_mode:
         raise IbanVerificationError(
@@ -134,7 +175,29 @@ def create_iban_change_challenge(
         if sup is None:
             raise IbanVerificationError(f"Trusted supplier {supplier_name!r} not found.")
 
-        contact_channel, trusted_contact = _pick_trusted_contact(sup, preferred_channel=channel)
+        if clean_email or clean_phone:
+            ch = (channel or "both").strip().lower()
+            if ch == "phone":
+                if not clean_phone:
+                    raise IbanVerificationError("Phone number is required when channel is 'phone'.")
+                contact_channel, trusted_contact = "phone", clean_phone
+            elif ch == "email":
+                if not clean_email:
+                    raise IbanVerificationError("Email address is required when channel is 'email'.")
+                contact_channel, trusted_contact = "email", clean_email
+            elif ch == "both":
+                if clean_phone and clean_email:
+                    contact_channel, trusted_contact = "both", f"{clean_phone} / {clean_email}"
+                elif clean_phone:
+                    contact_channel, trusted_contact = "phone", clean_phone
+                else:
+                    contact_channel, trusted_contact = "email", clean_email
+            else:
+                raise IbanVerificationError(f"Unsupported contact channel {channel!r}; use 'phone', 'email', or 'both'.")
+            contact_source = "user_entered"
+        else:
+            contact_channel, trusted_contact = _pick_trusted_contact(sup, preferred_channel=channel)
+            contact_source = "trusted_suppliers"
         current_trusted = normalize_iban(sup["trusted_iban"])
         if current_trusted and norm_new == current_trusted:
             raise IbanVerificationError(
@@ -182,6 +245,9 @@ def create_iban_change_challenge(
                 "old_iban_masked": old_masked,
                 "new_iban_masked": new_masked,
                 "contact_channel": contact_channel,
+                "contact_source": contact_source,
+                "email_provided": bool(clean_email),
+                "phone_provided": bool(clean_phone),
                 "expires_at": expires_dt.isoformat(),
                 "demo_mode": True,
             },

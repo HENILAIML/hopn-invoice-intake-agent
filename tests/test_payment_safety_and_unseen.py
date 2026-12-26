@@ -91,11 +91,6 @@ def _csrf(html: str) -> str:
     return m.group(1)
 
 
-def _login(client, username: str, password: str) -> None:
-    tok = _csrf(client.get("/login").get_data(as_text=True))
-    client.post("/login", data={"csrf_token": tok, "username": username, "password": password}, follow_redirects=True)
-
-
 def test_strict_proposal_priority_order() -> None:
     """Exact first-matching-rule-wins order:
     1. REJECTED: confirmed_duplicate, invalid_iban, shared_iban_other_supplier
@@ -497,28 +492,12 @@ def test_web_edit_after_approval_cancels_approval_and_unauthorized_blocked(tmp_p
     r = process_document(pdf, db_path=db_path, extractor=_FixedExt(ext), as_of=date(2026, 12, 26))
     app = create_app(
         settings=Settings(db_path=db_path, outbox_dir=outbox, hold_dir=hold, mongodb_uri=""),
-        users={
-            "alice": {"password_hash": generate_password_hash("pw-alice"), "role": "approver"},
-            "bob": {"password_hash": generate_password_hash("pw-bob"), "role": "viewer"},
-        },
         secret_key="test-key",
     )
     app.config["TESTING"] = True
     c = app.test_client()
 
-    # Viewer direct POST blocked with 403
-    _login(c, "bob", "pw-bob")
-    v_tok = _csrf(c.get(f"/documents/{r['document_id']}").get_data(as_text=True))
-    for path, data in (
-        (f"/documents/{r['document_id']}/decide", {"csrf_token": v_tok, "action": "APPROVE_FOR_PAYMENT", "reason": "x"}),
-        (f"/documents/{r['document_id']}/edit-all", {"csrf_token": v_tok, "payment_reference": "X", "reason": "x"}),
-        (f"/documents/{r['document_id']}/delete", {"csrf_token": v_tok}),
-        ("/documents/delete-all", {"csrf_token": v_tok, "confirm_delete_all": "1"}),
-    ):
-        assert c.post(path, data=data).status_code == 403
-
-    # Approver approves -> verified payment -> status displays Paid
-    _login(c, "alice", "pw-alice")
+    # Approves -> verified payment -> status displays Paid
     tok = _csrf(c.get(f"/documents/{r['document_id']}").get_data(as_text=True))
     c.post(
         f"/documents/{r['document_id']}/decide",

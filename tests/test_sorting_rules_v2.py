@@ -217,14 +217,10 @@ def test_new_vendor_trusted_contact_gate_and_rejected_reopen_enforced(tmp_path: 
     # UI shows 'New Vendor - Not Verified' and hides plain Approve button; shows Verify & Approve form
     app = create_app(
         settings=Settings(db_path=db, outbox_dir=outbox, hold_dir=hold, mongodb_uri=""),
-        users={"alice": {"password_hash": generate_password_hash("pw"), "role": "approver"}},
         secret_key="test-key",
     )
     app.config["TESTING"] = True
     c = app.test_client()
-    login_html = c.get("/login").get_data(as_text=True)
-    tok = re.search(r'name="csrf_token"\s+value="([^"]+)"', login_html).group(1)
-    c.post("/login", data={"csrf_token": tok, "username": "alice", "password": "pw"})
 
     home_html = c.get("/").get_data(as_text=True)
     assert "New Vendor - Not Verified" in home_html

@@ -279,32 +279,12 @@ def test_e2e_30_mock_scenarios_and_full_ui_verification(tmp_path: Path) -> None:
     # --- FULL E2E UI CHECKS ---
     app = create_app(
         settings=Settings(db_path=db, outbox_dir=outbox, hold_dir=hold, mongodb_uri=""),
-        users={
-            "alice": {"password_hash": generate_password_hash("pw-a"), "role": "approver"},
-            "bob": {"password_hash": generate_password_hash("pw-b"), "role": "viewer"},
-        },
         secret_key="e2e-30-key",
     )
     app.config["TESTING"] = True
     c = app.test_client()
 
-    # Viewer blocked on mutations (403)
-    lp = c.get("/login").get_data(as_text=True)
-    ltok = re.search(r'name="csrf_token"\s+value="([^"]+)"', lp).group(1)
-    c.post("/login", data={"csrf_token": ltok, "username": "bob", "password": "pw-b"})
-    v_home = c.get("/").get_data(as_text=True)
-    vtok = re.search(r'name="csrf_token"\s+value="([^"]+)"', v_home).group(1)
-    assert 'value="APPROVE_FOR_PAYMENT"' not in v_home
-    assert "#verify-new-vendor" not in v_home
-    assert c.post("/documents/1/decide", data={"csrf_token": vtok, "action": "APPROVE_FOR_PAYMENT"}).status_code == 403
-    assert c.post("/documents/6/verify-and-approve", data={"csrf_token": vtok, "email": "x@y.com", "note": "n", "confirm_trusted_contact": "1"}).status_code == 403
-
-    # Approver: verify exactly 5 status tabs + All, counts sum == 30, zero full IBAN leaks
-    c.post("/logout", data={"csrf_token": vtok})
-    lp = c.get("/login").get_data(as_text=True)
-    ltok = re.search(r'name="csrf_token"\s+value="([^"]+)"', lp).group(1)
-    c.post("/login", data={"csrf_token": ltok, "username": "alice", "password": "pw-a"})
-
+    # Verify exactly 6 status tabs + All, counts sum == 30, zero full IBAN leaks
     home = c.get("/").get_data(as_text=True)
     tabs = _parse_tabs(home)
     assert list(tabs.keys()) == ["All", "Ready to Pay", "Pending", "Needs Review", "Rejected", "Approved", "Paid"]

@@ -94,26 +94,58 @@
     {% if not verified_iban_present %}
       <div class="soft-alert soft-alert-amber">This document has no verified extracted IBAN to propose.</div>
     {% else %}
-      {% set default_channel = 'phone' if (matched_sup and matched_sup.phone) else 'email' %}
+      {% set saved_phone = matched_sup.phone if matched_sup and matched_sup.phone else '' %}
+      {% set saved_email = matched_sup.email if matched_sup and matched_sup.email else '' %}
+      {% set default_channel = 'both' if (saved_phone and saved_email) else ('phone' if saved_phone else 'email') %}
       <form method="post" action="{{ url_for('iban_change', doc_id=doc.id) }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <input type="hidden" name="step" value="request">
         <div class="otp-form-grid">
           <div>
-            <label id="lbl-channel">Contact channel</label>
+            <label for="otp_email">Email address for OTP &amp; confirmation</label>
+            <input
+              class="full-width"
+              id="otp_email"
+              name="email"
+              type="email"
+              placeholder="accounts@supplier.example"
+              value="{{ saved_email }}"
+              required
+            >
+          </div>
+          <div>
+            <label for="otp_phone">Phone number for OTP &amp; confirmation</label>
+            <input
+              class="full-width"
+              id="otp_phone"
+              name="phone"
+              type="tel"
+              placeholder="+49 30 0000 1101"
+              value="{{ saved_phone }}"
+              required
+            >
+          </div>
+        </div>
+        <div class="otp-form-grid mt-1">
+          <div>
+            <label id="lbl-channel">Send OTP via</label>
             <div class="cselect full-width" data-cselect>
               <input type="hidden" name="channel" value="{{ default_channel }}">
               <button class="cselect-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="lbl-channel">
-                <span class="cselect-label">{{ 'Trusted phone' if default_channel == 'phone' else 'Trusted email' }}</span>
+                <span class="cselect-label">{{ 'Email & Phone (both)' if default_channel == 'both' else ('Phone' if default_channel == 'phone' else 'Email') }}</span>
                 <svg class="cselect-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
               </button>
               <ul class="cselect-menu" role="listbox">
-                <li class="cselect-option {% if default_channel == 'phone' %}is-selected{% endif %}" role="option" tabindex="-1" data-value="phone" data-label="Trusted phone" aria-selected="{{ 'true' if default_channel == 'phone' else 'false' }}">
-                  <span>Trusted phone</span>
+                <li class="cselect-option {% if default_channel == 'both' %}is-selected{% endif %}" role="option" tabindex="-1" data-value="both" data-label="Email &amp; Phone (both)" aria-selected="{{ 'true' if default_channel == 'both' else 'false' }}">
+                  <span>Email &amp; Phone (both)</span>
                   <svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
                 </li>
-                <li class="cselect-option {% if default_channel == 'email' %}is-selected{% endif %}" role="option" tabindex="-1" data-value="email" data-label="Trusted email" aria-selected="{{ 'true' if default_channel == 'email' else 'false' }}">
-                  <span>Trusted email</span>
+                <li class="cselect-option {% if default_channel == 'phone' %}is-selected{% endif %}" role="option" tabindex="-1" data-value="phone" data-label="Phone" aria-selected="{{ 'true' if default_channel == 'phone' else 'false' }}">
+                  <span>Phone</span>
+                  <svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
+                </li>
+                <li class="cselect-option {% if default_channel == 'email' %}is-selected{% endif %}" role="option" tabindex="-1" data-value="email" data-label="Email" aria-selected="{{ 'true' if default_channel == 'email' else 'false' }}">
+                  <span>Email</span>
                   <svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
                 </li>
               </ul>

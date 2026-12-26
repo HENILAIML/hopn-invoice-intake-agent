@@ -289,3 +289,52 @@ def test_cli_update_iban_cannot_bypass_otp(seeded_db: Path, monkeypatch, capsys)
     rc2 = cli.main(["--db", str(seeded_db), "update-iban", "--supplier", "Northstar Components Ltd", "--iban", NEW_IBAN, "--user", "Alice", "--note", "try", "--otp", "0000000"])
     assert rc2 == 1
     assert "Invalid OTP" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not _has_stdnum(), reason="python-stdnum not installed")
+def test_iban_change_accepts_email_and_phone_for_otp(seeded_db: Path) -> None:
+    # Invalid email or short phone refused cleanly
+    with pytest.raises(IbanVerificationError, match="Invalid email"):
+        create_iban_change_challenge(
+            seeded_db,
+            supplier_name="Northstar Components Ltd",
+            new_iban=NEW_IBAN,
+            user="Alice",
+            note="verify",
+            demo_otp_mode=True,
+            channel="both",
+            email="not-an-email",
+            phone="+31-20-555-0199",
+        )
+    with pytest.raises(IbanVerificationError, match="Invalid phone"):
+        create_iban_change_challenge(
+            seeded_db,
+            supplier_name="Northstar Components Ltd",
+            new_iban=NEW_IBAN,
+            user="Alice",
+            note="verify",
+            demo_otp_mode=True,
+            channel="both",
+            email="ap@northstar.example",
+            phone="123",
+        )
+
+    # Valid email + phone with channel='both' stores both contacts and verifies OTP
+    ch = create_iban_change_challenge(
+        seeded_db,
+        supplier_name="Northstar Components Ltd",
+        new_iban=NEW_IBAN,
+        user="Alice",
+        note="Verified email and phone",
+        demo_otp_mode=True,
+        channel="both",
+        email="finance@northstar.example",
+        phone="+31 20 555 0199",
+    )
+    assert ch["contact_channel"] == "both"
+    assert "finance@northstar.example" in ch["trusted_contact"]
+    assert "+31 20 555 0199" in ch["trusted_contact"]
+    res = verify_iban_change_challenge(
+        seeded_db, challenge_id=ch["challenge_id"], otp=ch["demo_otp"], user="Alice"
+    )
+    assert res["new_iban_masked"] != ch["old_iban_masked"]

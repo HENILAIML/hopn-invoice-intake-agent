@@ -64,13 +64,11 @@ def test_upload_to_payment(tmp_path: Path, monkeypatch) -> None:
 
     app = create_app(
         settings=Settings(db_path=db, outbox_dir=outbox, hold_dir=tmp_path / "hold", mongodb_uri=""),
-        users={"alice": {"password_hash": generate_password_hash("pw"), "role": "approver"}},
         secret_key="e2e-key",
         extractor_factory=lambda cfg: extractor,
     )
     app.config["TESTING"] = True
     client = app.test_client()
-    client.post("/login", data={"csrf_token": _token(client, "/login"), "username": "alice", "password": "pw"})
 
     for pdf, name in ((good, "good.pdf"), (bad, "bad.pdf"), (copy, "copy.pdf")):
         _upload(client, pdf, name)
@@ -92,7 +90,7 @@ def test_upload_to_payment(tmp_path: Path, monkeypatch) -> None:
     approve(good_id)
     assert [p.name for p in outbox.glob("payment_doc_*.json")] == [f"payment_doc_{good_id}.json"]
     assert SAVED_IBAN not in (outbox / f"payment_doc_{good_id}.json").read_text(encoding="utf-8")
-    assert _rows(db, f"SELECT * FROM audit_log WHERE document_id = {good_id} AND approver_name = 'alice'")
+    assert _rows(db, f"SELECT * FROM audit_log WHERE document_id = {good_id} AND approver_name = 'approver'")
 
     _upload(client, good, "good-again.pdf")
     assert _rows(db, "SELECT status FROM documents ORDER BY id DESC LIMIT 1")[0]["status"] == "REJECTED"

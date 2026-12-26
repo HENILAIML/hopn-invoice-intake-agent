@@ -1,22 +1,7 @@
 /* Local same-origin UI enhancements (CSP script-src 'self'). No external libraries. */
 
 document.addEventListener("DOMContentLoaded", () => {
-  // 1. Password show/hide eye toggle on the login screen
-  document.querySelectorAll("[data-toggle-password]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const targetId = btn.getAttribute("data-toggle-password");
-      const input = targetId ? document.getElementById(targetId) : null;
-      if (!input) return;
-      const showing = input.type === "text";
-      input.type = showing ? "password" : "text";
-      btn.setAttribute("aria-pressed", showing ? "false" : "true");
-      btn.setAttribute("aria-label", showing ? "Show password" : "Hide password");
-      btn.classList.toggle("is-active", !showing);
-      input.focus();
-    });
-  });
-
-  // 2. Collapsible filter bar & upload drawer toggles on the dashboard
+  // 1. Collapsible filter bar & upload drawer toggles on the dashboard
   document.querySelectorAll("[data-toggle-panel]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const panelId = btn.getAttribute("data-toggle-panel");

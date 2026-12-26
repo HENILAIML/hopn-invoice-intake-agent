@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Literal
 
@@ -146,11 +146,13 @@ _PARTIAL_PAYMENT_RE = re.compile(
 )
 _NON_INV_NUM_WORDS = {"DATE", "DUE", "TOTAL", "AMOUNT", "PAGE", "NUMBER", "NUM", "INFO", "DETAILS", "SUMMARY"}
 _ISO_CURRENCIES_RE = re.compile(r"\b(EUR|USD|GBP|CHF|INR|JPY|CAD|AUD|SEK|NOK|DKK|PLN|CZK|KWD|BHD|OMR|KRW)\b")
-# Match total/amount-due lines (incl. Dutch "totaal") while excluding subtotal/line/VAT/tax/net/discount totals.
+# Match total/amount-due lines (incl. Dutch "totaal" and optional parenthesized currency like "Total (EUR) 586.67")
+# while excluding subtotal/line/VAT/tax/net/discount totals.
 _TOTAL_LABEL_RE = re.compile(
     r"(?<!sub)(?<!sub-)(?<!line )(?<!line-)(?<!vat )(?<!tax )(?<!net )(?<!discount )(?<!btw )(?<!btw-)"
     r"\b(grand\s+total|total\s+due|amount\s+due|balance\s+due|invoice\s+total|total|totaal)\b"
     r"(?:\s*/\s*(?:grand\s+total|total\s+due|amount\s+due|balance\s+due|total|totaal)\b)?"
+    r"(?:\s*\((?:EUR|USD|GBP|CHF|INR|JPY|CAD|AUD|SEK|NOK|DKK|PLN|CZK|KWD|BHD|OMR|KRW)\))?"
     r"(?:"
     r"\s*[:=]\s*(?:(?:EUR|USD|GBP|CHF|INR|JPY|CAD|AUD|SEK|NOK|DKK|PLN|CZK|KWD|BHD|OMR|KRW)\s+|[€$£]\s*)?(-?\d[\d.,]*)"
     r"|\s+(?:(?:EUR|USD|GBP|CHF|INR|JPY|CAD|AUD|SEK|NOK|DKK|PLN|CZK|KWD|BHD|OMR|KRW)\s+|[€$£]\s*)(-?\d[\d.,]*)"
@@ -158,6 +160,23 @@ _TOTAL_LABEL_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_PAYMENT_TERMS_DAYS_RE = re.compile(
+    r"\b(?:payment\s+(?:due|terms)|due\s+in|net)\s*[:\-]?\s*(?:net\s+)?(\d{1,3})\s*days?\b",
+    re.IGNORECASE,
+)
+
+
+def _derive_due_date_from_terms(inv_date: date | None, visible_text: str | None) -> tuple[date | None, str | None]:
+    """Derive a due date from explicit payment-terms wording like 'Payment due: 14 days' or 'Net 30 days'."""
+    if inv_date is None or not visible_text:
+        return None, None
+    m = _PAYMENT_TERMS_DAYS_RE.search(visible_text)
+    if not m:
+        return None, None
+    days = int(m.group(1))
+    if not (0 <= days <= 365):
+        return None, None
+    return inv_date + timedelta(days=days), m.group(0).strip()
 _INVOICE_VAT_RATE_RE = re.compile(
     r"\b(?:VAT|BTW|Sales\s+Tax|Tax|GST)\b(?:\s+rate)?\s*[:(@]?\s*(\d{1,2}(?:[.,]\d{1,2})?)\s*%",
     re.IGNORECASE,
@@ -1332,9 +1351,11 @@ def _check_iban_and_supplier(
             )
             return
 
-        # Check whether this unsaved supplier previously submitted a non-rejected invoice with a DIFFERENT IBAN.
+        # Check whether this unsaved supplier previously submitted a clean (non-rejected/failed/flagged)
+        # invoice with a DIFFERENT IBAN. Skip FLAGGED docs so a suspicious IBAN-change invoice never
+        # poisons the baseline IBAN for later clean invoices from the same supplier.
         for prev in (earlier_documents or []):
-            if prev.get("document_type") != "invoice" or prev.get("status") == "REJECTED":
+            if prev.get("document_type") != "invoice" or prev.get("status") in ("REJECTED", "FAILED", "FLAGGED"):
                 continue
             if (prev.get("normalized_supplier") or "").strip() == norm_sup and norm_sup:
                 prev_iban = _extract_doc_iban_norm(prev)
@@ -1537,6 +1558,7 @@ def _check_dates(
     extraction: VerifiedExtractionResult,
     as_of: date,
     summary: ChecksSummary,
+    visible_text: str | None = None,
 ) -> None:
     """Flag future invoice dates and inverted date order; record overdue strictly as a non-blocking label."""
     if extraction.document_type != "invoice" or extraction.invoice is None:
@@ -1544,6 +1566,9 @@ def _check_dates(
     inv = extraction.invoice
     inv_date = parse_date_strict(inv.invoice_date.value)
     due_date = parse_date_strict(inv.due_date.value)
+    derived_terms_label: str | None = None
+    if due_date is None and inv.due_date.value is None:
+        due_date, derived_terms_label = _derive_due_date_from_terms(inv_date, visible_text)
 
     if inv_date is None:
         summary.checks.append(
@@ -1603,13 +1628,18 @@ def _check_dates(
             )
         )
     else:
+        detail_msg = (
+            f"Derived due date {due_date.isoformat()} from '{derived_terms_label}'."
+            if derived_terms_label
+            else "Due date is on or after invoice date."
+        )
         summary.checks.append(
             CheckResult(
                 name="date_order",
                 status="PASSED",
                 expected=f"due_date >= {inv_date.isoformat()}",
                 found=due_date.isoformat(),
-                detail="Due date is on or after invoice date.",
+                detail=detail_msg,
             )
         )
 
@@ -1772,7 +1802,11 @@ def _check_suspicious_text(doc_read: DocumentReadResult, summary: ChecksSummary)
         )
 
 
-def _check_required_and_evidence(extraction: VerifiedExtractionResult, summary: ChecksSummary) -> None:
+def _check_required_and_evidence(
+    extraction: VerifiedExtractionResult,
+    summary: ChecksSummary,
+    visible_text: str | None = None,
+) -> None:
     """Create review findings for unknown doc types or missing/uncertain/unverified required fields."""
     if extraction.document_type == "other":
         summary.findings.append(
@@ -1797,9 +1831,13 @@ def _check_required_and_evidence(extraction: VerifiedExtractionResult, summary: 
                 )
             )
             return
+        inv_date_parsed = parse_date_strict(extraction.invoice.invoice_date.value)
+        derived_due, _ = _derive_due_date_from_terms(inv_date_parsed, visible_text)
         for fname in REQUIRED_INVOICE_FIELDS:
             fld: VerifiedField = getattr(extraction.invoice, fname)
             if fld.value is None:
+                if fname == "due_date" and derived_due is not None:
+                    continue
                 summary.findings.append(
                     Finding(
                         code="missing_required_field",
@@ -1925,11 +1963,12 @@ def run_all_checks(
 ) -> ChecksSummary:
     """Run all deterministic checks and return structured ChecksSummary."""
     summary = ChecksSummary()
+    vis_text = doc_read.visible_text_for_model or ""
     _check_suspicious_text(doc_read, summary)
     _check_single_invoice_and_partial(extraction, doc_read, summary)
-    _check_required_and_evidence(extraction, summary)
+    _check_required_and_evidence(extraction, summary, visible_text=vis_text)
     _check_duplicates(sha256, extraction, earlier_documents, summary)
     _check_iban_and_supplier(extraction, trusted_suppliers, summary, earlier_documents=earlier_documents)
     _check_arithmetic(extraction, doc_read, summary)
-    _check_dates(extraction, as_of, summary)
+    _check_dates(extraction, as_of, summary, visible_text=vis_text)
     return summary

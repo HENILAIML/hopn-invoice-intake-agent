@@ -1,22 +1,21 @@
-"""Secure local Flask review UI for HOPn Document Intake Agent (Tier 2).
+"""Local Flask review UI for HOPn Document Intake Agent (Tier 2).
 
 What it does:
-- Serves a login-protected, role-gated review UI on 127.0.0.1 (debug=False).
-- Lets viewers inspect documents, masked evidence, checks, findings, redacted PDF
+- Serves a direct-access (no login) review UI on 127.0.0.1 (debug=False).
+- Lets users inspect documents, masked evidence, checks, findings, redacted PDF
   page previews with field bounding-box highlights, and the append-only audit log.
-- Lets approvers upload one PDF at a time, resolve non-IBAN-mismatch findings,
-  record corrections beside originals, recheck documents, approve/override actions,
-  retry FAILED executions, and run the document-linked two-step OTP IBAN change flow.
+- Lets users upload PDFs, resolve non-IBAN-mismatch findings, record corrections
+  beside originals, recheck documents, approve/override actions, retry FAILED
+  executions, and run the document-linked two-step OTP IBAN change flow.
 
 What it does NOT do:
 - Does NOT write directly to SQLite (every mutation delegates to src/ pipeline modules).
 - Does NOT allow typing a new IBAN manually in the change form (always read from the
   document's verified extracted field).
-- Does NOT bypass CSRF, role checks, demo-OTP default-off guard, or backend approval rules.
+- Does NOT bypass CSRF, demo-OTP default-off guard, or backend approval rules.
 - Does NOT send real SMS/email OTPs and is NOT production-ready (local assessment UI only).
 
 Important safety limits:
-- Login rate limiting is in-memory per process (resets on restart).
 - PDF previews hide any page containing raster images or any text that remains IBAN-shaped
   after redaction.
 - Never run with debug=True or bind publicly without a proper production WSGI stack, HTTPS,
@@ -27,7 +26,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import getpass
 import io
 import json
 import logging
@@ -39,7 +37,6 @@ import time
 import uuid
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
-from functools import wraps
 from pathlib import Path
 from typing import Any, Callable
 
@@ -56,7 +53,6 @@ from flask import (
     url_for,
 )
 from flask_wtf.csrf import CSRFError, CSRFProtect
-from werkzeug.security import check_password_hash, generate_password_hash
 
 from src.approval import (
     ALLOWED_ACTIONS,
@@ -107,24 +103,12 @@ from src.pipeline import process_document
 logger = logging.getLogger(__name__)
 
 _IBAN_ANY_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:[ \u00a0]?[A-Z0-9]{4}){2,7}(?:[ \u00a0]?[A-Z0-9]{1,4})?\b")
-_MAX_LOGIN_FAILURES = 5
-_LOGIN_WINDOW_SECONDS = 300
 _EXPECTED_FILE = PROJECT_ROOT / "documents" / "samples" / "expected_results.json"
 
 
-def _load_users_from_env() -> dict[str, dict[str, str]]:
-    """Load login accounts from environment variable password hashes (never plaintext in code)."""
-    users: dict[str, dict[str, str]] = {}
-    app_user = os.getenv("WEB_APPROVER_USER", "approver").strip() or "approver"
-    app_hash = os.getenv("WEB_APPROVER_PASSWORD_HASH", "").strip()
-    if app_hash:
-        users[app_user] = {"password_hash": app_hash, "role": "approver"}
-
-    view_user = os.getenv("WEB_VIEWER_USER", "viewer").strip() or "viewer"
-    view_hash = os.getenv("WEB_VIEWER_PASSWORD_HASH", "").strip()
-    if view_hash:
-        users[view_user] = {"password_hash": view_hash, "role": "viewer"}
-    return users
+def _default_actor() -> str:
+    """Return the local actor label stored in the audit log when login is disabled."""
+    return os.getenv("WEB_DEFAULT_USER", "approver").strip() or "approver"
 
 
 def _seed_defaults_if_present(db_path: Path) -> None:
@@ -432,14 +416,13 @@ def _safe_error_text(exc: Exception, settings: Settings) -> str:
 def create_app(
     *,
     settings: Settings | None = None,
-    users: dict[str, dict[str, str]] | None = None,
     extractor_factory: Callable[[Settings], Any] | None = None,
     secret_key: str | None = None,
     upload_replay_default: bool = False,
 ) -> Flask:
     """Create and configure the Flask review app without performing any SQL writes directly.
 
-    Accepts optional settings/users/extractor_factory overrides solely for isolated tests.
+    Accepts optional settings/extractor_factory overrides solely for isolated tests.
     """
     cfg = settings or Settings.from_env()
     _seed_defaults_if_present(cfg.db_path)
@@ -466,14 +449,10 @@ def create_app(
 
     @app.errorhandler(CSRFError)
     def _handle_csrf_error(exc: CSRFError):
-        """Re-render a fresh login form (HTTP 400) on stale login CSRF tokens instead of a dead page."""
-        if request.endpoint == "login":
-            flash("Your login form expired. Please sign in again.", "error")
-            return render_template("login.html", configured=bool(configured_users)), 400
+        """Return HTTP 400 on invalid or expired CSRF tokens."""
         return exc.description, 400
 
-    configured_users = users if users is not None else _load_users_from_env()
-    login_failures: dict[tuple[str, str], list[float]] = {}
+    default_user = _default_actor()
     mongo_status_cache: dict[str, Any] = {"ts": 0.0, "status": None}
     upload_dir = Path(tempfile.gettempdir()) / "hopn_ui_uploads"
 
@@ -718,45 +697,6 @@ def create_app(
         stem = re.sub(r"^\d+_", "", stem)
         return stem.replace("_", " ").strip().title() or val
 
-    def _is_rate_limited(client_ip: str, username: str) -> bool:
-        """Check whether recent failed logins exceed the in-memory lockout threshold."""
-        key = (client_ip, username.lower())
-        now = time.monotonic()
-        recent = [t for t in login_failures.get(key, []) if now - t < _LOGIN_WINDOW_SECONDS]
-        login_failures[key] = recent
-        return len(recent) >= _MAX_LOGIN_FAILURES
-
-    def _record_login_failure(client_ip: str, username: str) -> None:
-        """Record one failed login timestamp for rate limiting."""
-        key = (client_ip, username.lower())
-        login_failures.setdefault(key, []).append(time.monotonic())
-
-    def _clear_login_failures(client_ip: str, username: str) -> None:
-        """Reset failed login attempts after successful authentication."""
-        login_failures.pop((client_ip, username.lower()), None)
-
-    def _require_login(fn: Callable) -> Callable:
-        """Redirect unauthenticated visitors to the login screen."""
-        @wraps(fn)
-        def wrapper(*args, **kwargs):
-            """Ensure a logged-in session exists before invoking the route handler."""
-            if "user" not in session or "role" not in session:
-                return redirect(url_for("login"))
-            return fn(*args, **kwargs)
-        return wrapper
-
-    def _require_approver(fn: Callable) -> Callable:
-        """Require authenticated approver role; viewers always receive HTTP 403."""
-        @wraps(fn)
-        def wrapper(*args, **kwargs):
-            """Ensure an authenticated approver session exists before invoking the route handler."""
-            if "user" not in session or "role" not in session:
-                return redirect(url_for("login"))
-            if session.get("role") != "approver":
-                abort(403, description="Approver role is required to perform this action.")
-            return fn(*args, **kwargs)
-        return wrapper
-
     def _get_extractor():
         """Build the configured extractor for single-PDF upload processing."""
         if extractor_factory is not None:
@@ -793,40 +733,6 @@ def create_app(
         if not val:
             return "-"
         return mapping.get(val, val.replace("_", " ").title())
-
-    @app.route("/login", methods=["GET", "POST"])
-    def login():
-        """Authenticate a configured viewer or approver account with rate limiting."""
-        if request.method == "POST":
-            username = (request.form.get("username") or "").strip()
-            password = request.form.get("password") or ""
-            client_ip = request.remote_addr or "127.0.0.1"
-
-            if _is_rate_limited(client_ip, username):
-                flash("Too many failed login attempts. Please wait 5 minutes and try again.", "error")
-                return render_template("login.html", configured=bool(configured_users)), 429
-
-            account = configured_users.get(username)
-            if account and check_password_hash(account["password_hash"], password):
-                _clear_login_failures(client_ip, username)
-                session.clear()
-                session["user"] = username
-                session["role"] = account["role"]
-                return redirect(url_for("reports"))
-
-            _record_login_failure(client_ip, username)
-            flash("Invalid username or password.", "error")
-            return render_template("login.html", configured=bool(configured_users)), 401
-
-        return render_template("login.html", configured=bool(configured_users))
-
-    @app.route("/logout", methods=["POST"])
-    @_require_login
-    def logout():
-        """Clear the user session and redirect back to the login screen."""
-        session.clear()
-        flash("Signed out.", "info")
-        return redirect(url_for("login"))
 
     def _compute_due_meta(doc: dict[str, Any]) -> dict[str, Any]:
         """Compute plain-English due date text, urgency tone, and sort key (most urgent first)."""
@@ -865,6 +771,7 @@ def create_app(
             d["is_new_vendor"] = False
             d["payment_hard_blocks"] = []
             d["can_mark_ready"] = False
+            d["needs_override_confirm"] = False
             d.update(_compute_due_meta(d))
             if st in approved_group_statuses:
                 full = get_document(cfg.db_path, d["id"])
@@ -875,6 +782,11 @@ def create_app(
                 full = get_document(cfg.db_path, d["id"])
                 if full is not None:
                     c_data = json.loads(full["checks_json"]) if full.get("checks_json") else {}
+                    c_list = c_data.get("checks") or []
+                    d["needs_override_confirm"] = (
+                        any(c.get("status") in ("FAILED", "NOT_RUN") for c in c_list)
+                        or full.get("decided_action") is not None
+                    )
                     d["is_new_vendor"] = bool(c_data.get("is_new_vendor")) or any(
                         f.get("code") == "unknown_supplier" and not f.get("resolved")
                         for f in (full.get("findings") or [])
@@ -913,7 +825,6 @@ def create_app(
         return docs, counts
 
     @app.route("/")
-    @_require_login
     def index():
         """List processed documents with status, type, supplier, overdue, and issue-date filters."""
         all_docs = list_documents(cfg.db_path)
@@ -1010,7 +921,6 @@ def create_app(
         )
 
     @app.route("/upload", methods=["POST"])
-    @_require_approver
     def upload():
         """Ingest 1 to 10 PDFs safely, run Python checks, log to MongoDB, and wait for human approval.
 
@@ -1113,7 +1023,6 @@ def create_app(
         return redirect(url_for("index"))
 
     @app.route("/documents/<int:doc_id>")
-    @_require_login
     def document_detail(doc_id: int):
         """Show masked extracted evidence, checks, findings, redacted PDF preview, and actions."""
         doc = get_document(cfg.db_path, doc_id)
@@ -1302,7 +1211,6 @@ def create_app(
         return known_ibans, ext
 
     @app.route("/documents/<int:doc_id>/redacted.pdf")
-    @_require_login
     def document_redacted_pdf(doc_id: int):
         """Serve a memory-redacted copy of the PDF with all IBANs permanently blacked out."""
         doc = get_document(cfg.db_path, doc_id)
@@ -1322,7 +1230,6 @@ def create_app(
             return Response(mask_ibans_in_text(str(exc)), status=422, mimetype="text/plain")
 
     @app.route("/documents/<int:doc_id>/output")
-    @_require_login
     def document_output_file(doc_id: int):
         """Download the mock payment/draft/hold JSON generated after human approval (IBAN-masked)."""
         doc = get_document(cfg.db_path, doc_id)
@@ -1343,7 +1250,6 @@ def create_app(
         )
 
     @app.route("/documents/<int:doc_id>/preview/<int:page_num>.png")
-    @_require_login
     def document_preview(doc_id: int, page_num: int):
         """Serve a redacted PNG preview of one PDF page with IBANs blacked out."""
         doc = get_document(cfg.db_path, doc_id)
@@ -1367,14 +1273,13 @@ def create_app(
             return Response(mask_ibans_in_text(str(exc)), status=422, mimetype="text/plain")
 
     @app.route("/documents/<int:doc_id>/approve", methods=["POST"])
-    @_require_approver
     def action_approve(doc_id: int):
         """Approve the document's proposed action via src.approval.approve_document."""
         try:
             res = approve_document(
                 cfg.db_path,
                 doc_id,
-                user=session["user"],
+                user=default_user,
                 outbox_dir=cfg.outbox_dir,
                 hold_dir=cfg.hold_dir,
             )
@@ -1389,7 +1294,6 @@ def create_app(
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/override", methods=["POST"])
-    @_require_approver
     def action_override(doc_id: int):
         """Override the document's proposed action with a written reason."""
         action = (request.form.get("action") or "").strip()
@@ -1399,7 +1303,7 @@ def create_app(
                 cfg.db_path,
                 doc_id,
                 action=action,
-                user=session["user"],
+                user=default_user,
                 reason=reason,
                 outbox_dir=cfg.outbox_dir,
                 hold_dir=cfg.hold_dir,
@@ -1415,12 +1319,11 @@ def create_app(
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/findings/<int:finding_id>/resolve", methods=["POST"])
-    @_require_approver
     def action_resolve_finding(doc_id: int, finding_id: int):
         """Resolve one non-iban_mismatch finding with a required note."""
         note = (request.form.get("note") or "").strip()
         try:
-            res = resolve_finding(cfg.db_path, doc_id, finding_id, user=session["user"], note=note)
+            res = resolve_finding(cfg.db_path, doc_id, finding_id, user=default_user, note=note)
             rem = res["remaining_unresolved"]
             rem_msg = "All issues resolved." if rem == 0 else f"{rem} issue(s) left."
             flash(f"Issue resolved. {rem_msg} Status: {_short_status(res['new_status'])}.", "success")
@@ -1429,7 +1332,6 @@ def create_app(
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/correct", methods=["POST"])
-    @_require_approver
     def action_correct_field(doc_id: int):
         """Store a human correction beside the original extraction and rerun checks."""
         field_path = (request.form.get("field_path") or "").strip()
@@ -1441,7 +1343,7 @@ def create_app(
                 doc_id,
                 field_path=field_path,
                 new_value=new_value,
-                user=session["user"],
+                user=default_user,
                 reason=reason,
             )
             flash(
@@ -1455,7 +1357,6 @@ def create_app(
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/edit-all", methods=["POST"])
-    @_require_approver
     def action_edit_all(doc_id: int):
         """Allow an approver to edit any field on any document (any status) and rerun all checks."""
         field_keys = (
@@ -1472,7 +1373,7 @@ def create_app(
                 cfg.db_path,
                 doc_id,
                 fields=fields,
-                user=session["user"],
+                user=default_user,
                 reason=reason,
                 outbox_dir=cfg.outbox_dir,
                 hold_dir=cfg.hold_dir,
@@ -1488,7 +1389,6 @@ def create_app(
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/decide", methods=["POST"])
-    @_require_approver
     def action_decide(doc_id: int):
         """Record an approver decision enforcing hard payment blocks and second confirmation server-side."""
         action = (request.form.get("action") or "").strip()
@@ -1500,7 +1400,7 @@ def create_app(
                 cfg.db_path,
                 doc_id,
                 action=action,
-                user=session["user"],
+                user=default_user,
                 reason=reason,
                 outbox_dir=cfg.outbox_dir,
                 hold_dir=cfg.hold_dir,
@@ -1517,19 +1417,20 @@ def create_app(
             if res.get("archived_output_path"):
                 msg += " Previous payment instruction archived to prevent double payment."
             flash(mask_ibans_in_text(msg), "success")
+            if request.form.get("from_list") == "1" and res["action"] == "APPROVE_FOR_PAYMENT" and res["payment_instruction_created"]:
+                return redirect(url_for("index", status="PAID"))
         except (ApprovalError, ExecutionRefusedError, ExecutionFailedError) as exc:
             flash(_safe_error_text(exc, cfg), "error")
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/delete", methods=["POST"])
-    @_require_approver
     def action_delete_document(doc_id: int):
         """Soft-delete one document from the dashboard while keeping Activity Log intact."""
         try:
             res = delete_document_record(
                 cfg.db_path,
                 doc_id,
-                user=session["user"],
+                user=default_user,
                 outbox_dir=cfg.outbox_dir,
                 hold_dir=cfg.hold_dir,
             )
@@ -1540,7 +1441,6 @@ def create_app(
         return redirect(url_for("index"))
 
     @app.route("/documents/delete-all", methods=["POST"])
-    @_require_approver
     def action_delete_all():
         """Soft-delete all active documents after explicit confirmation checkbox."""
         if request.form.get("confirm_delete_all") != "1":
@@ -1549,7 +1449,7 @@ def create_app(
         try:
             res = delete_all_documents(
                 cfg.db_path,
-                user=session["user"],
+                user=default_user,
                 outbox_dir=cfg.outbox_dir,
                 hold_dir=cfg.hold_dir,
             )
@@ -1560,7 +1460,6 @@ def create_app(
         return redirect(url_for("index"))
 
     @app.route("/documents/<int:doc_id>/mark-ready", methods=["POST"])
-    @_require_approver
     def action_mark_ready(doc_id: int):
         """Manually move an eligible Needs Review invoice to Ready to Pay (requires reason + confirmation)."""
         reason = (request.form.get("reason") or "").strip()
@@ -1569,7 +1468,7 @@ def create_app(
             res = move_to_ready_to_pay(
                 cfg.db_path,
                 doc_id,
-                user=session["user"],
+                user=default_user,
                 reason=reason,
                 confirm_override=confirm_override,
             )
@@ -1583,7 +1482,6 @@ def create_app(
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/reopen", methods=["POST"])
-    @_require_approver
     def action_reopen(doc_id: int):
         """Explicitly reopen a decided document (including APPROVED) with a required reason."""
         reason = (request.form.get("reason") or "").strip()
@@ -1591,7 +1489,7 @@ def create_app(
             res = reopen_document(
                 cfg.db_path,
                 doc_id,
-                user=session["user"],
+                user=default_user,
                 reason=reason,
                 outbox_dir=cfg.outbox_dir,
                 hold_dir=cfg.hold_dir,
@@ -1606,18 +1504,16 @@ def create_app(
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/recheck", methods=["POST"])
-    @_require_approver
     def action_recheck(doc_id: int):
         """Rerun deterministic checks on an undecided document against current trusted records."""
         try:
-            res = recheck_document(cfg.db_path, doc_id, user=session["user"])
+            res = recheck_document(cfg.db_path, doc_id, user=default_user)
             flash(f"Checked again. Status: {_short_status(res['new_status'])}.", "success")
         except ApprovalError as exc:
             flash(_safe_error_text(exc, cfg), "error")
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/add-supplier", methods=["POST"])
-    @_require_approver
     def action_add_supplier(doc_id: int):
         """Verify and add a NEW supplier from a flagged invoice, then rerun all checks."""
         doc = get_document(cfg.db_path, doc_id)
@@ -1635,13 +1531,13 @@ def create_app(
                 email=email,
                 phone=phone,
                 iban=iban,
-                user=session["user"],
+                user=default_user,
                 note=note,
                 document_id=doc_id,
             )
             msg = f"Added verified supplier {added['name']} ({added['iban_masked']})."
             if doc.get("decided_action") is None:
-                rch = recheck_document(cfg.db_path, doc_id, user=session["user"])
+                rch = recheck_document(cfg.db_path, doc_id, user=default_user)
                 msg += f" Status is now {_short_status(rch['new_status'])}."
             flash(mask_ibans_in_text(msg), "success")
         except ApprovalError as exc:
@@ -1649,7 +1545,6 @@ def create_app(
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/verify-and-approve", methods=["POST"])
-    @_require_approver
     def action_verify_and_approve(doc_id: int):
         """Server-enforced flow: verify a new vendor via trusted contact, save it, then approve payment."""
         email = (request.form.get("email") or "").strip()
@@ -1664,7 +1559,7 @@ def create_app(
                 phone=phone,
                 note=note,
                 confirm_trusted_contact=confirm,
-                user=session["user"],
+                user=default_user,
                 outbox_dir=cfg.outbox_dir,
                 hold_dir=cfg.hold_dir,
             )
@@ -1680,7 +1575,6 @@ def create_app(
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/retry-exec", methods=["POST"])
-    @_require_approver
     def action_retry_exec(doc_id: int):
         """Retry a FAILED execution for an existing approval (never executes twice after success)."""
         try:
@@ -1691,7 +1585,6 @@ def create_app(
         return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/iban-change", methods=["GET", "POST"])
-    @_require_approver
     def iban_change(doc_id: int):
         """Document-linked two-step OTP trusted-IBAN change screen.
 
@@ -1724,23 +1617,27 @@ def create_app(
                     flash("Refused: this document has no verified extracted IBAN to propose.", "error")
                     return redirect(url_for("iban_change", doc_id=doc_id))
                 channel = (request.form.get("channel") or "").strip() or None
+                email = (request.form.get("email") or "").strip() or None
+                phone = (request.form.get("phone") or "").strip() or None
                 note = (request.form.get("note") or "").strip()
                 try:
                     ch = create_iban_change_challenge(
                         cfg.db_path,
                         supplier_name=sup_name,
                         new_iban=verified_iban,
-                        user=session["user"],
+                        user=default_user,
                         note=note,
                         demo_otp_mode=cfg.demo_otp_mode,
                         ttl_seconds=cfg.otp_ttl_seconds,
                         max_attempts=cfg.otp_max_attempts,
                         channel=channel,
+                        email=email,
+                        phone=phone,
                     )
                     # Store demo code briefly in the server-signed session solely for the confirmation screen.
                     session["last_demo_challenge_id"] = ch["challenge_id"]
                     session["last_demo_otp"] = ch.get("demo_otp")
-                    flash("OTP challenge created (Demo only, no SMS is sent).", "info")
+                    flash("OTP challenge created (Demo only, no real SMS or email is sent).", "info")
                     return redirect(url_for("iban_change", doc_id=doc_id, challenge_id=ch["challenge_id"]))
                 except IbanVerificationError as exc:
                     flash(_safe_error_text(exc, cfg), "error")
@@ -1754,17 +1651,18 @@ def create_app(
                         cfg.db_path,
                         challenge_id=challenge_id,
                         otp=otp_value,
-                        user=session["user"],
+                        user=default_user,
                     )
                     session.pop("last_demo_challenge_id", None)
                     session.pop("last_demo_otp", None)
-                    flash(
-                        mask_ibans_in_text(
-                            f"Trusted IBAN updated for {res['supplier']} ({res['old_iban_masked']} -> {res['new_iban_masked']}). "
-                            "Run Recheck below to clear any matching invoice finding."
-                        ),
-                        "success",
-                    )
+                    msg = f"Trusted IBAN updated for {res['supplier']} ({res['old_iban_masked']} -> {res['new_iban_masked']})."
+                    if doc.get("decided_action") is None:
+                        try:
+                            rch = recheck_document(cfg.db_path, doc_id, user=default_user)
+                            msg += f" Document checked again — status is now {_short_status(rch['new_status'])}."
+                        except ApprovalError as rch_exc:
+                            msg += f" Could not recheck automatically: {_safe_error_text(rch_exc, cfg)}"
+                    flash(mask_ibans_in_text(msg), "success")
                     return redirect(url_for("document_detail", doc_id=doc_id))
                 except IbanVerificationError as exc:
                     flash(_safe_error_text(exc, cfg), "error")
@@ -1954,7 +1852,6 @@ def create_app(
         }
 
     @app.route("/reports")
-    @_require_login
     def reports():
         """Render the read-only local monthly BI report (pure SVG/CSS, no external Power BI/CDN)."""
         selected_month = (request.args.get("month") or "").strip()
@@ -1962,7 +1859,6 @@ def create_app(
         return render_template("reports.html", report=report, mongo_status=_get_mongo_status())
 
     @app.route("/reports/export.csv")
-    @_require_login
     def reports_export_csv():
         """Download the monthly summary table as a formula-safe CSV with no full IBANs."""
         report = _build_monthly_report()
@@ -1994,7 +1890,6 @@ def create_app(
         )
 
     @app.route("/audit")
-    @_require_login
     def audit():
         """Render the read-only chronological UTC activity log with filters and masked IBANs."""
         event_filter = (request.args.get("event") or "").strip().lower()
@@ -2087,16 +1982,10 @@ def create_app(
 
 
 def main() -> int:
-    """Run the local-only Flask development server (127.0.0.1, debug=False) or hash a password."""
+    """Run the local-only Flask development server (127.0.0.1, debug=False)."""
     parser = argparse.ArgumentParser(description="HOPn local Flask review UI (127.0.0.1 only, debug off).")
-    parser.add_argument("--hash-password", action="store_true", help="Interactively generate a Werkzeug password hash.")
     parser.add_argument("--port", type=int, default=5000)
     args = parser.parse_args()
-
-    if args.hash_password:
-        pw = getpass.getpass("Enter password to hash: ")
-        print(generate_password_hash(pw))
-        return 0
 
     app = create_app()
     # Explicitly bind loopback only with debug disabled.

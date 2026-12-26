@@ -9,7 +9,6 @@ from pathlib import Path
 
 import fitz
 import pytest
-from werkzeug.security import generate_password_hash
 
 from src.config import PROMPT_VERSION, Settings
 from src.db import connect, get_document
@@ -30,25 +29,6 @@ def _extract_csrf(html: str) -> str:
     return m.group(1)
 
 
-def _login(client, username: str, password: str):
-    """Fetch login CSRF token and submit credentials."""
-    get_res = client.get("/login")
-    token = _extract_csrf(get_res.get_data(as_text=True))
-    return client.post(
-        "/login",
-        data={"csrf_token": token, "username": username, "password": password},
-        follow_redirects=True,
-    )
-
-
-def _make_users() -> dict[str, dict[str, str]]:
-    """Build test-only hashed viewer and approver accounts (no real passwords)."""
-    return {
-        "alice": {"password_hash": generate_password_hash("approver-pass-test"), "role": "approver"},
-        "bob": {"password_hash": generate_password_hash("viewer-pass-test"), "role": "viewer"},
-    }
-
-
 def _make_test_app(db_path: Path, tmp_path: Path, *, demo_otp: bool = False, max_pdf_bytes: int = 20 * 1024 * 1024, extractor_factory=None):
     """Create an isolated Flask test app backed by a temporary SQLite DB and outbox."""
     settings = Settings(
@@ -60,7 +40,6 @@ def _make_test_app(db_path: Path, tmp_path: Path, *, demo_otp: bool = False, max
     )
     app = create_app(
         settings=settings,
-        users=_make_users(),
         extractor_factory=extractor_factory,
         secret_key="test-secret-key-for-pytest-only",
     )
@@ -166,47 +145,15 @@ def test_auth_redirect_rate_limit_csrf_and_viewer_rbac(seeded_db: Path, tmp_path
     app, _ = _make_test_app(seeded_db, tmp_path)
     client = app.test_client()
 
-    # Unauthenticated access redirects to login
+    # Direct access works without login; login/logout routes are removed
     for path in ("/", f"/documents/{r1['document_id']}", "/audit", f"/documents/{r1['document_id']}/iban-change"):
         res = client.get(path)
-        assert res.status_code == 302 and "/login" in res.headers["Location"]
+        assert res.status_code == 200
+    assert client.get("/login").status_code == 404
+    assert client.post("/logout").status_code == 404
 
-    # Login rate limit after 5 failed attempts -> 429
-    for _ in range(5):
-        tok = _extract_csrf(client.get("/login").get_data(as_text=True))
-        res_bad = client.post("/login", data={"csrf_token": tok, "username": "alice", "password": "wrong"})
-        assert res_bad.status_code == 401
-    tok = _extract_csrf(client.get("/login").get_data(as_text=True))
-    res_lock = client.post("/login", data={"csrf_token": tok, "username": "alice", "password": "wrong"})
-    assert res_lock.status_code == 429
-
-    # Viewer can read but cannot mutate (403)
-    _login(client, "bob", "viewer-pass-test")
-    assert client.get("/").status_code == 200
-    assert client.get(f"/documents/{r1['document_id']}").status_code == 200
-    assert client.get("/audit").status_code == 200
-    tok = _extract_csrf(client.get("/").get_data(as_text=True))
-    assert client.post(f"/documents/{r1['document_id']}/approve", data={"csrf_token": tok}).status_code == 403
-    assert client.post(f"/documents/{r1['document_id']}/override", data={"csrf_token": tok, "action": "REJECT", "reason": "no"}).status_code == 403
-    assert client.get(f"/documents/{r1['document_id']}/iban-change").status_code == 403
-
-    # Missing CSRF token is rejected with 400
+    # Missing CSRF token is still rejected with 400
     assert client.post(f"/documents/{r1['document_id']}/approve", data={}).status_code == 400
-
-    # Stale/missing CSRF token on /login re-renders a fresh login form (HTTP 400) instead of a dead page
-    client.post("/logout", data={"csrf_token": _extract_csrf(client.get("/").get_data(as_text=True))})
-    stale_res = client.post("/login", data={"csrf_token": "stale-token", "username": "alice", "password": "wrong"})
-    assert stale_res.status_code == 400
-    stale_html = stale_res.get_data(as_text=True)
-    assert "Your login form expired. Please sign in again." in stale_html
-    fresh_tok = _extract_csrf(stale_html)
-    login_after_stale = client.post(
-        "/login",
-        data={"csrf_token": fresh_tok, "username": "bob", "password": "viewer-pass-test"},
-        follow_redirects=True,
-    )
-    assert login_after_stale.status_code == 200
-    assert "bob" in login_after_stale.get_data(as_text=True)
 
 
 def test_list_filters_approve_once_refuse_twice_and_bank_letter_blocked(
@@ -217,7 +164,6 @@ def test_list_filters_approve_once_refuse_twice_and_bank_letter_blocked(
     r5 = process_document(samples_dir / "05_bank_change_letter_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
     app, settings = _make_test_app(seeded_db, tmp_path)
     client = app.test_client()
-    _login(client, "alice", "approver-pass-test")
 
     # Filters: status, type, supplier
     f_sup = client.get("/?supplier=Harborline+Freight+B.V.").get_data(as_text=True)
@@ -282,7 +228,6 @@ def test_iban_preview_redaction_and_hide_unredactable_image_page(seeded_db: Path
 
     app, _ = _make_test_app(seeded_db, tmp_path)
     client = app.test_client()
-    _login(client, "bob", "viewer-pass-test")
 
     # Clean text PDF returns redacted PNG (with highlight box for non-IBAN field)
     png_res = client.get(f"/documents/{r_clean['document_id']}/preview/1.png?field=total")
@@ -321,7 +266,6 @@ def test_ui_otp_demo_off_wrong_expiry_lockout_equal_iban_and_recheck(seeded_db: 
     # 1. DEMO_OTP_MODE off (default) refuses OTP challenge
     app_off, _ = _make_test_app(seeded_db, tmp_path, demo_otp=False)
     c_off = app_off.test_client()
-    _login(c_off, "alice", "approver-pass-test")
     tok = _extract_csrf(c_off.get(f"/documents/{r_new['document_id']}/iban-change").get_data(as_text=True))
     res_off = c_off.post(f"/documents/{r_new['document_id']}/iban-change", data={"csrf_token": tok, "step": "request", "channel": "phone", "note": "called"}, follow_redirects=True)
     assert "Demo OTP mode is OFF" in res_off.get_data(as_text=True)
@@ -329,7 +273,6 @@ def test_ui_otp_demo_off_wrong_expiry_lockout_equal_iban_and_recheck(seeded_db: 
     # 2. DEMO_OTP_MODE on
     app_on, settings = _make_test_app(seeded_db, tmp_path, demo_otp=True)
     client = app_on.test_client()
-    _login(client, "alice", "approver-pass-test")
     tok = _extract_csrf(client.get(f"/documents/{r_new['document_id']}/iban-change").get_data(as_text=True))
 
     # Equal IBAN refused
@@ -378,15 +321,19 @@ def test_ui_otp_demo_off_wrong_expiry_lockout_equal_iban_and_recheck(seeded_db: 
     res_exp = client.post(f"/documents/{r_new['document_id']}/iban-change", data={"csrf_token": tok, "step": "verify", "challenge_id": cid2, "otp": otp2}, follow_redirects=True)
     assert "expired" in res_exp.get_data(as_text=True)
 
-    # Right code -> succeeds -> recheck -> approve -> payment JSON
-    res_req3 = client.post(f"/documents/{r_new['document_id']}/iban-change", data={"csrf_token": tok, "step": "request", "channel": "phone", "note": "final"}, follow_redirects=True)
+    # Right code -> succeeds -> auto-rechecks out of Needs Review into Ready to Pay -> approve -> payment JSON
+    res_req3 = client.post(f"/documents/{r_new['document_id']}/iban-change", data={"csrf_token": tok, "step": "request", "channel": "both", "email": "ap@northstar.example", "phone": "+31-20-555-0199", "note": "final"}, follow_redirects=True)
     cid3 = int(re.search(r'name="challenge_id"\s+value="(\d+)"', res_req3.get_data(as_text=True)).group(1))
     otp3 = re.search(r'class="demo-code">(\d{6})<', res_req3.get_data(as_text=True)).group(1)
     res_ok = client.post(f"/documents/{r_new['document_id']}/iban-change", data={"csrf_token": tok, "step": "verify", "challenge_id": cid3, "otp": otp3}, follow_redirects=True)
-    assert "Trusted IBAN updated" in res_ok.get_data(as_text=True)
+    ok_html = res_ok.get_data(as_text=True)
+    assert "Trusted IBAN updated" in ok_html
+    assert "Ready to Pay" in ok_html
+    # Must immediately leave Needs Review and appear in Ready to Pay without manual recheck
+    assert f"documents/{r_new['document_id']}" not in client.get("/?status=NEEDS_REVIEW").get_data(as_text=True)
+    assert f"documents/{r_new['document_id']}" in client.get("/?status=READY_TO_PAY").get_data(as_text=True)
+    assert get_document(settings.db_path, r_new["document_id"])["status"] == "PENDING_APPROVAL"
 
-    res_rch = client.post(f"/documents/{r_new['document_id']}/recheck", data={"csrf_token": tok}, follow_redirects=True)
-    assert "Status: Ready to Pay" in res_rch.get_data(as_text=True) or "Ready to Pay" in res_rch.get_data(as_text=True)
     res_app = client.post(f"/documents/{r_new['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
     assert "Paid" in res_app.get_data(as_text=True)
     assert (settings.outbox_dir / f"payment_doc_{r_new['document_id']}.json").exists()
@@ -406,7 +353,6 @@ def test_xss_escaping_and_bad_or_oversized_uploads(seeded_db: Path, tmp_path: Pa
 
     app, _ = _make_test_app(seeded_db, tmp_path, max_pdf_bytes=1024)
     client = app.test_client()
-    _login(client, "alice", "approver-pass-test")
 
     detail_html = client.get(f"/documents/{r_xss['document_id']}").get_data(as_text=True)
     assert "<script>alert(1)</script>" not in detail_html
@@ -422,7 +368,6 @@ def test_xss_escaping_and_bad_or_oversized_uploads(seeded_db: Path, tmp_path: Pa
     _make_iban_invoice_pdf(novel_pdf, "NOVEL-999", OLD_IBAN)
     app_rep, _ = _make_test_app(seeded_db, tmp_path)
     c_rep = app_rep.test_client()
-    _login(c_rep, "alice", "approver-pass-test")
     tok_rep = _extract_csrf(c_rep.get("/").get_data(as_text=True))
     res_miss = c_rep.post(
         "/upload",
@@ -441,22 +386,20 @@ def test_xss_escaping_and_bad_or_oversized_uploads(seeded_db: Path, tmp_path: Pa
 def test_ui_redesign_controls_eye_toggle_and_csp(
     seeded_db: Path, tmp_path: Path, sample_fake_extractor, samples_dir: Path
 ) -> None:
-    """Verify login eye toggle, same-origin CSP, compact summary bar, and overdue/issue-date filters."""
+    """Verify same-origin CSP, compact summary bar, and overdue/issue-date filters without login."""
     process_document(samples_dir / "01_invoice_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
     process_document(samples_dir / "07_overdue_invoice_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
 
     app, _ = _make_test_app(seeded_db, tmp_path)
     client = app.test_client()
 
-    login_res = client.get("/login")
-    login_html = login_res.get_data(as_text=True)
-    assert 'data-toggle-password="password"' in login_html
-    csp = login_res.headers.get("Content-Security-Policy", "")
+    dash_res = client.get("/")
+    assert dash_res.status_code == 200
+    csp = dash_res.headers.get("Content-Security-Policy", "")
     assert "script-src 'self'" in csp and "unsafe-inline" not in csp
     assert client.get("/static/app.js").status_code == 200
 
-    _login(client, "alice", "approver-pass-test")
-    dash_html = client.get("/").get_data(as_text=True)
+    dash_html = dash_res.get_data(as_text=True)
     for label in ("Ready to Pay", "Needs Review", "Overdue", "Paid", "Rejected", "Filters", "Issue Date"):
         assert label in dash_html
 
@@ -480,11 +423,6 @@ def test_monthly_report_and_csv_export_no_iban(
     app, _ = _make_test_app(seeded_db, tmp_path)
     client = app.test_client()
 
-    # Unauthenticated access redirects to login
-    assert client.get("/reports").status_code == 302
-    assert client.get("/reports/export.csv").status_code == 302
-
-    _login(client, "bob", "viewer-pass-test")
     rep_res = client.get("/reports")
     assert rep_res.status_code == 200
     rep_html = rep_res.get_data(as_text=True)
@@ -513,7 +451,6 @@ def test_edit_after_reject_on_hold_waiting_keeps_approved_locked(
 
     app, settings = _make_test_app(seeded_db, tmp_path)
     client = app.test_client()
-    _login(client, "alice", "approver-pass-test")
     tok = _extract_csrf(client.get(f"/documents/{r1['document_id']}").get_data(as_text=True))
 
     # 1. Approve #1 -> APPROVED stays strictly locked (cannot edit!)
@@ -620,7 +557,6 @@ def test_add_new_verified_supplier_unlocks_payment_and_blocks_duplicates(
 
     app, settings = _make_test_app(seeded_db, tmp_path)
     client = app.test_client()
-    _login(client, "alice", "approver-pass-test")
     tok = _extract_csrf(client.get(f"/documents/{res['document_id']}").get_data(as_text=True))
 
     # Detail page displays 'Add New Verified Supplier'
@@ -667,7 +603,6 @@ def test_reopen_approved_archives_payment_keeps_audit_and_reruns_checks(
     r1 = process_document(samples_dir / "01_invoice_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
     app, settings = _make_test_app(seeded_db, tmp_path)
     client = app.test_client()
-    _login(client, "alice", "approver-pass-test")
     tok = _extract_csrf(client.get(f"/documents/{r1['document_id']}").get_data(as_text=True))
 
     # Approve #1 -> payment file created
@@ -738,17 +673,7 @@ def test_approver_edit_and_override_blank_rejected_and_approved_docs(
     app, settings = _make_test_app(seeded_db, tmp_path)
     client = app.test_client()
 
-    # 1. Viewer RBAC: read-only, 403 on override routes
-    _login(client, "bob", "viewer-pass-test")
-    viewer_html = client.get(f"/documents/{r_blank['document_id']}").get_data(as_text=True)
-    assert "Approve Anyway" not in viewer_html
-    assert "Save Changes &amp; Recheck" not in viewer_html
-    v_tok = _extract_csrf(viewer_html)
-    assert client.post(f"/documents/{r_blank['document_id']}/edit-all", data={"csrf_token": v_tok, "supplier_name": "X", "reason": "nope"}).status_code == 403
-    assert client.post(f"/documents/{r_blank['document_id']}/decide", data={"csrf_token": v_tok, "action": "APPROVE_FOR_PAYMENT", "reason": "nope"}).status_code == 403
-
-    # Log in as approver
-    _login(client, "alice", "approver-pass-test")
+    # Direct access without login
     tok = _extract_csrf(client.get(f"/documents/{r_blank['document_id']}").get_data(as_text=True))
 
     # 2. Blank PDF: Edit button visible, direct Approve is HARD-BLOCKED until Supplier/Amount/Currency/IBAN filled
@@ -873,7 +798,7 @@ def test_approver_edit_and_override_blank_rejected_and_approved_docs(
 
     # 5. Activity Log shows who, reason, failed checks, missing payment fields, and old -> new values (no full IBAN)
     audit_html = client.get("/audit").get_data(as_text=True)
-    assert "alice" in audit_html
+    assert "approver" in audit_html
     assert "Reopened to verify supplier correction" in audit_html
     assert "Hold pending review" in audit_html
     assert "Typed values from physical copy" in audit_html
@@ -892,16 +817,7 @@ def test_delete_single_and_delete_all_preserves_audit_and_archives_payment(
     app, settings = _make_test_app(seeded_db, tmp_path)
     client = app.test_client()
 
-    # Viewer cannot delete (403) and sees no Delete button
-    _login(client, "bob", "viewer-pass-test")
-    v_home = client.get("/").get_data(as_text=True)
-    assert "Delete All" not in v_home
-    v_tok = _extract_csrf(v_home)
-    assert client.post(f"/documents/{r1['document_id']}/delete", data={"csrf_token": v_tok}).status_code == 403
-    assert client.post("/documents/delete-all", data={"csrf_token": v_tok, "confirm_delete_all": "1"}).status_code == 403
-
-    # Approver approves #1 -> payment file exists -> deletes #1 -> archived & removed from list
-    _login(client, "alice", "approver-pass-test")
+    # Approves #1 -> payment file exists -> deletes #1 -> archived & removed from list
     tok = _extract_csrf(client.get("/").get_data(as_text=True))
     client.post(f"/documents/{r1['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
     pay1 = settings.outbox_dir / f"payment_doc_{r1['document_id']}.json"
@@ -991,7 +907,6 @@ def test_batch_upload_proposes_only_never_auto_executes_or_auto_trusts(
         seeded_db, tmp_path, extractor_factory=lambda _cfg: _SingleResultExtractor(ext)
     )
     client = app.test_client()
-    _login(client, "alice", "approver-pass-test")
     tok = _extract_csrf(client.get("/").get_data(as_text=True))
 
     # Reject > 10 files cleanly
@@ -1049,7 +964,6 @@ def test_eight_status_tabs_exact_counts_and_transitions(
 
     app, settings = _make_test_app(seeded_db, tmp_path)
     client = app.test_client()
-    _login(client, "alice", "approver-pass-test")
 
     all_html = client.get("/").get_data(as_text=True)
     tabs = _parse_tab_counts(all_html)
@@ -1170,19 +1084,6 @@ def test_manual_mark_ready_override_and_hard_blocks(
 
     app, settings = _make_test_app(seeded_db, tmp_path)
     client = app.test_client()
-    # Viewer gets 403 and sees no mark-ready link
-    _login(client, "bob", "viewer-pass-test")
-    v_home = client.get("/").get_data(as_text=True)
-    assert "#mark-ready" not in v_home
-    vtok = _extract_csrf(v_home)
-    assert client.post(
-        f"/documents/{r4['document_id']}/mark-ready",
-        data={"csrf_token": vtok, "reason": "try", "confirm_ready_override": "1"},
-    ).status_code == 403
-
-    # Approver
-    client.post("/logout", data={"csrf_token": vtok})
-    _login(client, "alice", "approver-pass-test")
     home = client.get("/").get_data(as_text=True)
     assert f'href="/documents/{r4["document_id"]}#mark-ready"' in home
     assert f'href="/documents/{r3["document_id"]}#mark-ready"' not in home
@@ -1231,6 +1132,6 @@ def test_manual_mark_ready_override_and_hard_blocks(
     from src.db import get_audit_log
     events = [e for e in get_audit_log(settings.db_path, document_id=r4["document_id"]) if e["event_type"] == "MANUAL_READY_OVERRIDE"]
     assert len(events) == 1
-    assert events[0]["approver_name"] == "alice"
+    assert events[0]["approver_name"] == "approver"
     assert events[0]["override_reason"] == "Verified rounding difference with supplier"
 

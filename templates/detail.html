@@ -9,15 +9,13 @@
     </svg>
     Back to Documents
   </a>
-  {% if session.get('role') == 'approver' %}
-  <a class="btn btn-sm" href="#edit-section" data-open-details="edit-section">
-    <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M12 20h9"/>
-      <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/>
-    </svg>
-    Edit details
-  </a>
-  {% endif %}
+  <div class="gap-row">
+    <a class="btn btn-sm" href="#edit-section" data-open-details="edit-section">Edit details</a>
+    <form method="post" action="{{ url_for('action_delete_document', doc_id=doc.id) }}" data-confirm="Delete document #{{ doc.id }} from the dashboard?">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button class="btn btn-danger-outline btn-sm" type="submit">Delete</button>
+    </form>
+  </div>
 </div>
 
 <div class="detail-head">
@@ -31,7 +29,7 @@
   </div>
 </div>
 
-<!-- One calm unified summary strip (no rainbow stripes) -->
+<!-- Single clean summary strip -->
 <div class="summary-strip">
   <div class="summary-cell">
     <div class="summary-label">Status</div>
@@ -44,10 +42,10 @@
         {% endif %}
       {% elif doc.status == 'PENDING_APPROVAL' %}
         {% if is_new_vendor %}
-        <span class="badge badge-waiting"><span class="badge-dot" aria-hidden="true"></span>Pending</span>
-        <span class="badge badge-waiting">New Vendor - Not Verified</span>
+          <span class="badge badge-waiting"><span class="badge-dot" aria-hidden="true"></span>Pending</span>
+          <span class="badge badge-waiting">New Vendor - Not Verified</span>
         {% else %}
-        <span class="badge badge-ready"><span class="badge-dot" aria-hidden="true"></span>Ready to Pay</span>
+          <span class="badge badge-ready"><span class="badge-dot" aria-hidden="true"></span>Ready to Pay</span>
         {% endif %}
       {% elif doc.status == 'REJECTED' %}
         <span class="badge badge-rejected"><span class="badge-dot" aria-hidden="true"></span>Rejected</span>
@@ -100,14 +98,15 @@
 </div>
 
 <div class="grid-2 detail-grid">
-  <!-- Left Column: Simple Decision + Collapsed Tools -->
+  <!-- Left Column: One focused Decision card + Edit panel -->
   <div class="detail-col">
-    {% if session.get('role') == 'approver' %}
     <div class="card detail-card">
       <div class="card-head-clean">
         <h2>Decision</h2>
-        {% if doc.decided_action %}
-        <span class="badge {% if doc.status in ('APPROVED', 'APPROVED_FOR_PAYMENT') %}{{ 'badge-paid' if payment_verified else 'badge-approved' }}{% elif doc.status == 'REJECTED' %}badge-rejected{% elif doc.status == 'ON_HOLD' %}badge-hold{% elif doc.status == 'AWAITING_SUPPLIER' %}badge-waiting{% else %}badge-review{% endif %}">
+        {% if doc.status in ('APPROVED', 'APPROVED_FOR_PAYMENT') and payment_verified %}
+        <a class="btn btn-sm" href="{{ url_for('index', status='PAID') }}">View Paid &rarr;</a>
+        {% elif doc.decided_action %}
+        <span class="badge {% if doc.status == 'REJECTED' %}badge-rejected{% elif doc.status == 'ON_HOLD' %}badge-hold{% elif doc.status == 'AWAITING_SUPPLIER' %}badge-waiting{% else %}badge-review{% endif %}">
           {{ doc.decided_action|short_action }}
         </span>
         {% endif %}
@@ -125,21 +124,16 @@
         </div>
         {% endif %}
       {% endfor %}
+
       {% if has_security_outage %}
       <div class="soft-alert soft-alert-amber mb-1">
         <strong>Security check could not run.</strong>
-        This document was placed in Needs Review (not rejected as an attack) because the AI security check was unavailable.
+        Placed in Needs Review for safety.
       </div>
       {% endif %}
 
-      {% if doc.decided_action %}
-      <p class="detail-meta-note">
-        Decided by <strong>{{ doc.decided_by }}</strong> on {{ doc.decided_at|short_ts }}. You can change this decision below anytime.
-      </p>
-      {% endif %}
-
       {% if doc.execution and doc.execution.status == 'FAILED' %}
-      <div class="soft-alert soft-alert-red">
+      <div class="soft-alert soft-alert-red mb-1">
         <span>Could not save the output file.</span>
         <form method="post" action="{{ url_for('action_retry_exec', doc_id=doc.id) }}">
           <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -149,14 +143,17 @@
       {% endif %}
 
       {% if payment_file_exists %}
-      <div class="soft-alert soft-alert-red">
+      <div class="soft-alert soft-alert-red mb-1">
         <strong>Payment instruction already exists.</strong>
-        Changing fields or decision will archive the previous file so this invoice is not paid twice.
+        Changing fields or decision archives the old file so it is not paid twice.
+        {% if output_filename %}
+          <a class="ml-sm" href="{{ url_for('document_output_file', doc_id=doc.id) }}">Download file</a>
+        {% endif %}
       </div>
       {% endif %}
 
       {% if payment_hard_blocks %}
-      <div class="soft-alert soft-alert-red">
+      <div class="soft-alert soft-alert-red mb-1">
         <strong>Payment blocked (server-enforced):</strong>
         {% for blk in payment_hard_blocks %}
           <div>&bull; {{ blk }}</div>
@@ -165,7 +162,7 @@
       {% endif %}
 
       {% if failed_checks or skipped_checks or missing_payment_fields %}
-      <div class="soft-alert soft-alert-amber">
+      <div class="soft-alert soft-alert-amber mb-1">
         {% if failed_checks %}
         <div><strong>Failed:</strong> {% for c in failed_checks %}{{ c.name|friendly_code }}{% if not loop.last %}, {% endif %}{% endfor %}</div>
         {% endif %}
@@ -175,120 +172,137 @@
         {% if missing_payment_fields %}
         <div><strong>Missing for payment:</strong> {{ missing_payment_fields|join(', ') }}</div>
         {% endif %}
-        {% if doc.confidence %}
-        <div><strong>Confidence:</strong> {{ doc.confidence }}</div>
-        {% endif %}
       </div>
       {% endif %}
 
+      {# --- Primary Action (exactly ONE focused path per document state) --- #}
       {% if is_new_vendor %}
-      <form id="verify-new-vendor" method="post" action="{{ url_for('action_verify_and_approve', doc_id=doc.id) }}" class="mb-1">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <div class="edit-grid mb-1">
-          <div>
-            <label for="nv_email">Trusted Email (required)</label>
-            <input class="full-width" id="nv_email" name="email" type="text" placeholder="accounts@vendor.example" required>
+        <form id="verify-new-vendor" method="post" action="{{ url_for('action_verify_and_approve', doc_id=doc.id) }}" class="mb-1">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <div class="edit-grid mb-1">
+            <div>
+              <label for="nv_email">Trusted Email (required)</label>
+              <input class="full-width" id="nv_email" name="email" type="text" placeholder="accounts@vendor.example" required>
+            </div>
+            <div>
+              <label for="nv_phone">Trusted Phone (optional)</label>
+              <input class="full-width" id="nv_phone" name="phone" type="text" placeholder="+31-20-000-0000">
+            </div>
           </div>
-          <div>
-            <label for="nv_phone">Trusted Phone (optional)</label>
-            <input class="full-width" id="nv_phone" name="phone" type="text" placeholder="+31-20-000-0000">
+          <div class="mb-1">
+            <label for="nv_note">How you verified this vendor (required)</label>
+            <input class="full-width" id="nv_note" name="note" type="text" placeholder="e.g., Called official number and confirmed IBAN" required>
+          </div>
+          <label class="confirm-check mb-1">
+            <input type="checkbox" name="confirm_trusted_contact" value="1" required>
+            <span>I confirmed this vendor and IBAN via a trusted contact.</span>
+          </label>
+          <button class="btn btn-primary" type="submit">Verify New Vendor &amp; Approve</button>
+        </form>
+
+      {% elif doc.status == 'PENDING_APPROVAL' and not payment_hard_blocks %}
+        <form id="approve-form" method="post" action="{{ url_for('action_decide', doc_id=doc.id) }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          {% if has_check_warnings %}
+          <div class="mb-1">
+            <label for="decide_reason">Approval note (required because some checks were skipped/failed)</label>
+            <input class="full-width" id="decide_reason" name="reason" type="text" placeholder="Short reason to approve and mark Paid" required>
+          </div>
+          <label class="confirm-check mb-1">
+            <input type="checkbox" name="confirm_override" value="1" required>
+            <span>I reviewed the skipped/failed checks and confirm paying this bill.</span>
+          </label>
+          {% endif %}
+          {% if payment_file_exists %}
+          <label class="confirm-check mb-1">
+            <input type="checkbox" name="confirm_replace_payment" value="1" required>
+            <span>I confirm archiving the existing payment instruction (prevent double payment).</span>
+          </label>
+          {% endif %}
+          <div class="decision-actions">
+            <button class="btn btn-primary" type="submit" name="action" value="APPROVE_FOR_PAYMENT">Approve to Pay</button>
+          </div>
+        </form>
+
+      {% elif can_mark_ready %}
+        <form id="mark-ready" method="post" action="{{ url_for('action_mark_ready', doc_id=doc.id) }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <div class="mb-1">
+            <label for="mark_ready_reason">Reason to move to {% if is_new_vendor %}Pending{% else %}Ready to Pay{% endif %} (required)</label>
+            <input class="full-width" id="mark_ready_reason" name="reason" type="text" placeholder="Why is this bill okay to move forward?" required>
+          </div>
+          <label class="confirm-check mb-1">
+            <input type="checkbox" name="confirm_ready_override" value="1" required>
+            <span>I reviewed the warnings and confirm moving this bill to {% if is_new_vendor %}Pending{% else %}Ready to Pay{% endif %}.</span>
+          </label>
+          <button class="btn btn-primary" type="submit">Move to {% if is_new_vendor %}Pending{% else %}Ready to Pay{% endif %}</button>
+        </form>
+
+      {% elif doc.status in ('REJECTED', 'ON_HOLD', 'AWAITING_SUPPLIER') %}
+        <form method="post" action="{{ url_for('action_reopen', doc_id=doc.id) }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <div class="mb-1">
+            <label for="reopen_reason">Reopen &amp; recheck (edit details below first if fixing errors)</label>
+            <input class="full-width" id="reopen_reason" name="reason" type="text" placeholder="Reason to reopen and check again" required>
+          </div>
+          <button class="btn btn-primary" type="submit">Reopen &amp; Recheck</button>
+        </form>
+      {% elif doc.status in ('APPROVED', 'APPROVED_FOR_PAYMENT') %}
+        <p class="muted mb-0">
+          {% if doc.decided_by %}Approved by <strong>{{ doc.decided_by }}</strong> on {{ doc.decided_at|short_ts }}.{% endif %}
+          {% if payment_verified %}Mock payment file created — status is <strong>Paid</strong>.{% endif %}
+        </p>
+      {% endif %}
+
+      {% if has_iban_change_flow %}
+        <div class="soft-alert soft-alert-amber mt-1">
+          <strong>Bank account change detected</strong> ({{ old_trusted_iban_masked or 'None saved' }} &rarr; {{ verified_iban_masked }}).
+          <div class="mt-xs">
+            <a class="btn btn-secondary btn-sm" href="{{ url_for('iban_change', doc_id=doc.id) }}">Start Two-Step Verification &rarr;</a>
           </div>
         </div>
-        <div class="mb-1">
-          <label for="nv_note">How it was checked (required)</label>
-          <input class="full-width" id="nv_note" name="note" type="text" placeholder="e.g., Called number from official registry and confirmed IBAN" required>
-        </div>
-        <label class="confirm-check mb-1">
-          <input type="checkbox" name="confirm_trusted_contact" value="1" required>
-          <span>I confirmed this vendor and IBAN using a trusted contact (not just the invoice).</span>
-        </label>
-        <button class="btn btn-primary" type="submit">Verify New Vendor &amp; Approve</button>
-      </form>
       {% endif %}
 
-      {% if doc.status in ('REJECTED', 'ON_HOLD', 'AWAITING_SUPPLIER') %}
-      <form method="post" action="{{ url_for('action_reopen', doc_id=doc.id) }}" class="mb-1">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <div class="mb-1">
-          <label for="reopen_reason">Reopen &amp; recheck (written reason required — reruns all checks)</label>
-          <input class="full-width" id="reopen_reason" name="reason" type="text" placeholder="Why should this bill be checked again?" required>
-        </div>
-        <button class="btn" type="submit">Reopen &amp; Recheck</button>
-      </form>
-      {% endif %}
-
-      <form method="post" action="{{ url_for('action_decide', doc_id=doc.id) }}">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <div class="mb-1">
-          <label for="decide_reason">Reason {% if has_check_warnings %}(required){% else %}(optional for approval){% endif %}</label>
-          <input class="full-width" id="decide_reason" name="reason" type="text" placeholder="Short note for your decision" {% if has_check_warnings %}required{% endif %}>
-        </div>
-        {% if payment_file_exists %}
-        <label class="confirm-check mb-1">
-          <input type="checkbox" name="confirm_replace_payment" value="1" required>
-          <span>I confirm archiving the existing payment instruction (prevent double payment).</span>
-        </label>
-        {% endif %}
-        <div class="decision-actions">
-          {% if doc.status == 'PENDING_APPROVAL' and not payment_hard_blocks and not is_new_vendor %}
-          <button class="btn btn-primary" type="submit" name="action" value="APPROVE_FOR_PAYMENT">Approve</button>
+      <details class="mt-1">
+        <summary class="card-summary muted">Other decision (Hold / Message Supplier / Reject)</summary>
+        <form method="post" action="{{ url_for('action_decide', doc_id=doc.id) }}" class="mt-1">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <div class="mb-1">
+            <label for="other_reason">Reason (required)</label>
+            <input class="full-width" id="other_reason" name="reason" type="text" placeholder="Short note for this decision" required>
+          </div>
+          {% if payment_file_exists %}
+          <label class="confirm-check mb-1">
+            <input type="checkbox" name="confirm_replace_payment" value="1" required>
+            <span>I confirm archiving the existing payment instruction.</span>
+          </label>
           {% endif %}
-          <button class="btn" type="submit" name="action" value="ASK_SUPPLIER">Message Supplier</button>
-          <button class="btn" type="submit" name="action" value="FLAG_AS_SUSPICIOUS">Put on Hold</button>
-          <button class="btn btn-danger-outline" type="submit" name="action" value="REJECT">Reject</button>
-        </div>
-      </form>
-
-      {% if can_mark_ready %}
-      <form id="mark-ready" method="post" action="{{ url_for('action_mark_ready', doc_id=doc.id) }}" class="mt-1">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <div class="soft-alert soft-alert-amber mb-1">
-          <strong>Manual override: Move to {% if is_new_vendor %}Pending{% else %}Ready to Pay{% endif %}</strong>
-          <div>This does <strong>not</strong> pay the bill. It requires a written reason and confirmation, and is recorded in the Activity Log.</div>
-          {% if is_new_vendor %}
-          <div>Because this is a new vendor, it will move to <strong>Pending</strong> and still require trusted-contact verification before paying.</div>
-          {% endif %}
-        </div>
-        <div class="mb-1">
-          <label for="mark_ready_reason">Reason to move to {% if is_new_vendor %}Pending{% else %}Ready to Pay{% endif %} (required)</label>
-          <input class="full-width" id="mark_ready_reason" name="reason" type="text" placeholder="Explain why you checked the warnings and want to mark this Ready to Pay" required>
-        </div>
-        <label class="confirm-check mb-1">
-          <input type="checkbox" name="confirm_ready_override" value="1" required>
-          <span>I reviewed the warnings and skipped checks and confirm moving this bill to {% if is_new_vendor %}Pending{% else %}Ready to Pay{% endif %}.</span>
-        </label>
-        <button class="btn btn-primary" type="submit">Move to {% if is_new_vendor %}Pending{% else %}Ready to Pay{% endif %}</button>
-      </form>
-      {% elif doc.status in ('FLAGGED', 'NEEDS_CLARIFICATION') and ready_override_blocks %}
-      <div class="soft-alert soft-alert-red mt-1">
-        <strong>Cannot move to Ready to Pay:</strong>
-        {% for blk in ready_override_blocks %}
-          <div>&bull; {{ blk }}</div>
-        {% endfor %}
-      </div>
-      {% endif %}
+          <div class="decision-actions">
+            <button class="btn btn-sm" type="submit" name="action" value="ASK_SUPPLIER">Message Supplier</button>
+            <button class="btn btn-sm" type="submit" name="action" value="FLAG_AS_SUSPICIOUS">Put on Hold</button>
+            <button class="btn btn-danger-outline btn-sm" type="submit" name="action" value="REJECT">Reject</button>
+          </div>
+        </form>
+      </details>
     </div>
-    {% endif %}
 
-    <!-- Collapsed Edit Form (opened cleanly by clicking "Edit details" or this row) -->
-    {% if corrections or session.get('role') == 'approver' %}
+    <!-- Single collapsed Edit panel (works on ANY status, including Rejected) -->
     <details id="edit-section" class="card card-details detail-card">
       <summary class="card-summary">
         <span>Edit document details</span>
-        <span class="muted">{% if corrections %}{{ corrections|length }} edit(s){% else %}All fields{% endif %}</span>
+        <span class="muted">{% if corrections %}{{ corrections|length }} edit(s){% else %}Fix &amp; recheck{% endif %}</span>
       </summary>
 
       {% if corrections %}
       <div class="table-scroll mb-1">
         <table>
-          <thead><tr><th>Field</th><th>Old</th><th>New</th><th>By</th><th>Reason</th></tr></thead>
+          <thead><tr><th>Field</th><th>Old</th><th>New</th><th>Reason</th></tr></thead>
           <tbody>
             {% for cor in corrections %}
             <tr>
               <td>{{ cor.field_path|friendly_field }}</td>
               <td class="muted">{{ cor.original_value }}</td>
               <td><strong>{{ cor.corrected_value }}</strong></td>
-              <td>{{ cor.corrected_by }}</td>
               <td>{{ cor.reason }}</td>
             </tr>
             {% endfor %}
@@ -297,10 +311,9 @@
       </div>
       {% endif %}
 
-      {% if session.get('role') == 'approver' %}
       {% if payment_file_exists %}
-      <div class="soft-alert soft-alert-red">
-        <strong>Payment instruction exists.</strong> Saving edits archives the old file so this invoice is not paid twice.
+      <div class="soft-alert soft-alert-red mb-1">
+        <strong>Payment instruction exists.</strong> Saving edits archives the old file so it is not paid twice.
       </div>
       {% endif %}
       <form method="post" action="{{ url_for('action_edit_all', doc_id=doc.id) }}">
@@ -308,67 +321,55 @@
         {% if doc.document_type == 'supplier_letter' %}
         <div class="edit-grid mb-1">
           <div>
-            <label for="ed_supplier_name">Supplier Name</label>
-            <input class="full-width" id="ed_supplier_name" name="supplier_name" type="text" value="{{ all_field_values.supplier_name or '' }}">
+            <label for="ed_sup">Supplier Name</label>
+            <input class="full-width" id="ed_sup" name="supplier_name" type="text" value="{{ all_field_values.get('supplier_name', '') }}">
           </div>
           <div>
-            <label for="ed_effective_date">Effective Date</label>
-            <input class="full-width" id="ed_effective_date" name="effective_date" type="text" placeholder="YYYY-MM-DD" value="{{ all_field_values.effective_date or '' }}">
+            <label for="ed_eff">Effective Date</label>
+            <input class="full-width" id="ed_eff" name="effective_date" type="text" placeholder="YYYY-MM-DD" value="{{ all_field_values.get('effective_date', '') }}">
           </div>
           <div>
-            <label for="ed_old_iban">Old IBAN</label>
-            <input class="full-width" id="ed_old_iban" name="old_iban" type="text" placeholder="Leave blank to keep current">
+            <label for="ed_new_iban">New IBAN (leave blank to keep)</label>
+            <input class="full-width" id="ed_new_iban" name="new_iban" type="text" placeholder="Masked for safety">
           </div>
           <div>
-            <label for="ed_new_iban">New IBAN</label>
-            <input class="full-width" id="ed_new_iban" name="new_iban" type="text" placeholder="{{ doc.extracted_iban_masked or 'Type new IBAN' }}">
+            <label for="ed_old_iban">Old IBAN (leave blank to keep)</label>
+            <input class="full-width" id="ed_old_iban" name="old_iban" type="text" placeholder="Masked for safety">
           </div>
         </div>
         {% else %}
         <div class="edit-grid mb-1">
           <div>
-            <label for="ed_supplier_name">Supplier Name</label>
-            <input class="full-width" id="ed_supplier_name" name="supplier_name" type="text" value="{{ all_field_values.supplier_name or '' }}">
+            <label for="ed_sup">Supplier Name</label>
+            <input class="full-width" id="ed_sup" name="supplier_name" type="text" value="{{ all_field_values.get('supplier_name', '') }}">
           </div>
           <div>
-            <label for="ed_invoice_number">Invoice Number</label>
-            <input class="full-width" id="ed_invoice_number" name="invoice_number" type="text" value="{{ all_field_values.invoice_number or '' }}">
+            <label for="ed_inv">Invoice Number</label>
+            <input class="full-width" id="ed_inv" name="invoice_number" type="text" value="{{ all_field_values.get('invoice_number', '') }}">
           </div>
           <div>
-            <label for="ed_currency">Currency</label>
-            <input class="full-width" id="ed_currency" name="currency" type="text" placeholder="EUR" value="{{ all_field_values.currency or '' }}">
+            <label for="ed_cur">Currency</label>
+            <input class="full-width" id="ed_cur" name="currency" type="text" placeholder="EUR" value="{{ all_field_values.get('currency', '') }}">
           </div>
           <div>
-            <label for="ed_invoice_date">Invoice Date</label>
-            <input class="full-width" id="ed_invoice_date" name="invoice_date" type="text" placeholder="YYYY-MM-DD" value="{{ all_field_values.invoice_date or '' }}">
+            <label for="ed_sub">Subtotal</label>
+            <input class="full-width" id="ed_sub" name="subtotal" type="text" value="{{ all_field_values.get('subtotal', '') }}">
           </div>
           <div>
-            <label for="ed_due_date">Due Date</label>
-            <input class="full-width" id="ed_due_date" name="due_date" type="text" placeholder="YYYY-MM-DD" value="{{ all_field_values.due_date or '' }}">
+            <label for="ed_vat">VAT Amount</label>
+            <input class="full-width" id="ed_vat" name="vat_amount" type="text" value="{{ all_field_values.get('vat_amount', '') }}">
           </div>
           <div>
-            <label for="ed_payment_reference">Payment Reference</label>
-            <input class="full-width" id="ed_payment_reference" name="payment_reference" type="text" value="{{ all_field_values.payment_reference or '' }}">
+            <label for="ed_tot">Total Amount</label>
+            <input class="full-width" id="ed_tot" name="total" type="text" value="{{ all_field_values.get('total', '') }}">
           </div>
           <div>
-            <label for="ed_subtotal">Subtotal</label>
-            <input class="full-width" id="ed_subtotal" name="subtotal" type="text" placeholder="0.00" value="{{ all_field_values.subtotal or '' }}">
+            <label for="ed_date">Invoice Date</label>
+            <input class="full-width" id="ed_date" name="invoice_date" type="text" placeholder="YYYY-MM-DD" value="{{ all_field_values.get('invoice_date', '') }}">
           </div>
           <div>
-            <label for="ed_discount">Discount</label>
-            <input class="full-width" id="ed_discount" name="discount" type="text" placeholder="0.00" value="{{ all_field_values.discount or '' }}">
-          </div>
-          <div>
-            <label for="ed_charges">Charges</label>
-            <input class="full-width" id="ed_charges" name="charges" type="text" placeholder="0.00" value="{{ all_field_values.charges or '' }}">
-          </div>
-          <div>
-            <label for="ed_vat_amount">VAT Amount</label>
-            <input class="full-width" id="ed_vat_amount" name="vat_amount" type="text" placeholder="0.00" value="{{ all_field_values.vat_amount or '' }}">
-          </div>
-          <div>
-            <label for="ed_total">Total Amount</label>
-            <input class="full-width" id="ed_total" name="total" type="text" placeholder="0.00" value="{{ all_field_values.total or '' }}">
+            <label for="ed_due">Due Date</label>
+            <input class="full-width" id="ed_due" name="due_date" type="text" placeholder="YYYY-MM-DD" value="{{ all_field_values.get('due_date', '') }}">
           </div>
           <div>
             <label for="ed_iban">IBAN (leave blank to keep)</label>
@@ -383,24 +384,21 @@
         {% if payment_file_exists %}
         <label class="confirm-check mb-1">
           <input type="checkbox" name="confirm_replace_payment" value="1" required>
-          <span>I confirm archiving the existing payment instruction (prevent double payment).</span>
+          <span>I confirm archiving the existing payment instruction.</span>
         </label>
         {% endif %}
         <button class="btn btn-secondary" type="submit">Save Changes &amp; Recheck</button>
       </form>
-      {% endif %}
     </details>
-    {% endif %}
 
-    <!-- Collapsed New Supplier (only when supplier is unknown) -->
-    {% if has_unknown_supplier and session.get('role') == 'approver' and doc.status not in ('APPROVED', 'APPROVED_FOR_PAYMENT') %}
+    {% if has_unknown_supplier and doc.status not in ('APPROVED', 'APPROVED_FOR_PAYMENT') %}
     <details class="card card-details detail-card">
       <summary class="card-summary">
         <span>Add New Verified Supplier</span>
         <span class="badge badge-warn">Optional</span>
       </summary>
       <p class="muted mb-1">
-        <strong>{{ doc.supplier_name or 'This supplier' }}</strong> is not on your trusted list yet.
+        Save <strong>{{ doc.supplier_name or 'this supplier' }}</strong> to your trusted supplier list.
       </p>
       <form method="post" action="{{ url_for('action_add_supplier', doc_id=doc.id) }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -410,51 +408,52 @@
             <input class="full-width" id="sup_name" name="supplier_name" type="text" value="{{ doc.supplier_name or '' }}" required>
           </div>
           <div>
-            <label for="sup_email">Trusted Email</label>
-            <input class="full-width" id="sup_email" name="email" type="text" placeholder="accounts@supplier.example" required>
+            <label for="sup_email">Verified Email</label>
+            <input class="full-width" id="sup_email" name="email" type="text" placeholder="accounts@vendor.example" required>
           </div>
           <div>
             <label for="sup_phone">Phone (optional)</label>
-            <input class="full-width" id="sup_phone" name="phone" type="text" placeholder="+31-20-000-0000">
+            <input class="full-width" id="sup_phone" name="phone" type="text">
           </div>
           <div>
-            <label for="sup_iban">Verified IBAN</label>
-            <input class="full-width" id="sup_iban" name="iban" type="text" placeholder="DE97 9999 ..." required>
+            <label for="sup_iban">IBAN (blank uses invoice IBAN)</label>
+            <input class="full-width" id="sup_iban" name="iban" type="text" placeholder="{{ doc.extracted_iban_masked or 'Enter IBAN' }}">
           </div>
         </div>
         <div class="mb-1">
-          <label for="sup_note">Verification Note</label>
-          <input class="full-width" id="sup_note" name="note" type="text" placeholder="Confirmed supplier details by callback" required>
+          <label for="sup_note">Verification note (required)</label>
+          <input class="full-width" id="sup_note" name="note" type="text" placeholder="How you verified this supplier" required>
         </div>
-        <button class="btn btn-secondary" type="submit">Save Supplier &amp; Recheck</button>
+        <button class="btn btn-secondary btn-sm" type="submit">Add Supplier &amp; Recheck</button>
       </form>
     </details>
     {% endif %}
+  </div>
 
-    <!-- Two-Step Bank Account Change (only for bank-change letters or open IBAN mismatch) -->
-    {% if has_iban_change_flow and session.get('role') == 'approver' %}
-    <details class="card card-details detail-card" open>
-      <summary class="card-summary">
-        <span>Bank Account Change (Two-Step Check)</span>
-        <span class="badge badge-warn">Action</span>
-      </summary>
-      <p class="muted mb-1">Call the supplier's known contact and confirm a 6-digit code before changing the saved account.</p>
-      <div class="account-compare mb-1">
-        <div>
-          <div class="summary-label">Saved Account</div>
-          <div class="mt-xs">{{ old_trusted_iban_masked or 'None saved' }}</div>
-        </div>
-        <span class="flow-arrow">&rarr;</span>
-        <div>
-          <div class="summary-label">New Account</div>
-          <div class="mt-xs">{{ verified_iban_masked }}</div>
+  <!-- Right Column: Redacted Preview + compact collapsed Issues/Checks -->
+  <div class="detail-col">
+    <div class="card detail-card">
+      <div class="card-head-clean">
+        <h2>Preview (Page {{ preview_page }})</h2>
+        <div class="gap-row">
+          <a class="btn btn-sm" href="{{ url_for('document_redacted_pdf', doc_id=doc.id) }}" target="_blank" rel="noopener">Open</a>
+          <a class="btn btn-sm" href="{{ url_for('document_redacted_pdf', doc_id=doc.id, download=1) }}">Download</a>
         </div>
       </div>
-      <a class="btn btn-secondary btn-sm" href="{{ url_for('iban_change', doc_id=doc.id) }}">Start Two-Step Verification &rarr;</a>
-    </details>
-    {% endif %}
+      <div class="preview-frame">
+        <img class="preview-img" alt="Redacted PDF page preview"
+             src="{{ url_for('document_preview', doc_id=doc.id, page_num=preview_page, field=selected_field) }}">
+      </div>
+      {% if doc.page_count and doc.page_count > 1 %}
+      <div class="gap-row mt-1">
+        {% for p in range(1, doc.page_count + 1) %}
+          <a class="btn btn-sm {% if p == preview_page %}is-active{% endif %}"
+             href="{{ url_for('document_detail', doc_id=doc.id, page=p, highlight=selected_field) }}">Page {{ p }}</a>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </div>
 
-    <!-- Collapsed Issues List (only shown when findings exist) -->
     {% if findings %}
     <details class="card card-details detail-card">
       <summary class="card-summary">
@@ -471,10 +470,10 @@
         {% if f.resolved %}
           <p class="muted mt-xs mb-0">Resolved by {{ f.resolved_by }}: {{ f.resolution_note }}</p>
         {% elif f.code == 'iban_mismatch' %}
-          <p class="muted mt-xs mb-0">Use the two-step check above, then recheck.</p>
+          <p class="muted mt-xs mb-0">Use the two-step bank account check, then recheck.</p>
         {% elif f.code == 'unknown_supplier' %}
-          <p class="muted mt-xs mb-0">Add this supplier above, or approve/reject with a note.</p>
-        {% elif session.get('role') == 'approver' and not doc.decided_action %}
+          <p class="muted mt-xs mb-0">Verify this supplier on the left to approve.</p>
+        {% elif not doc.decided_action %}
           <form class="inline-form mt-1" method="post" action="{{ url_for('action_resolve_finding', doc_id=doc.id, finding_id=f.id) }}">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <input class="input-note-wide" type="text" name="note" placeholder="Short note to resolve" required>
@@ -486,95 +485,34 @@
     </details>
     {% endif %}
 
-    {% if session.get('role') == 'approver' %}
     <details class="card card-details detail-card">
       <summary class="card-summary">
-        <span>Delete document</span>
-        <span class="muted">Remove from list</span>
-      </summary>
-      <p class="muted mb-1">Removes this document from the dashboard so you can re-upload it fresh. Any payment file is archived safely and the Activity Log stays intact.</p>
-      <form method="post" action="{{ url_for('action_delete_document', doc_id=doc.id) }}" data-confirm="Delete document #{{ doc.id }} from the dashboard?">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <button class="btn btn-danger-outline btn-sm" type="submit">Delete Document #{{ doc.id }}</button>
-      </form>
-    </details>
-    {% endif %}
-  </div>
-
-  <!-- Right Column: Clean Preview + Collapsed Technical Details -->
-  <div class="detail-col">
-    <div class="card detail-card">
-      <div class="card-head-clean">
-        <h2>Preview (Page {{ preview_page }})</h2>
-        <div class="gap-row">
-          <a class="btn btn-sm" href="{{ url_for('document_redacted_pdf', doc_id=doc.id) }}" target="_blank" rel="noopener">Open</a>
-          <a class="btn btn-sm" href="{{ url_for('document_redacted_pdf', doc_id=doc.id, download=1) }}">Download</a>
-        </div>
-      </div>
-      <p class="muted mb-1">Bank account numbers are hidden automatically.</p>
-      <div class="preview-frame">
-        <img class="preview-img" alt="Redacted PDF page preview"
-             src="{{ url_for('document_preview', doc_id=doc.id, page_num=preview_page, field=selected_field) }}">
-      </div>
-      {% if doc.page_count and doc.page_count > 1 %}
-      <div class="gap-row mt-1">
-        {% for p in range(1, doc.page_count + 1) %}
-          <a class="btn btn-sm {% if p == preview_page %}is-active{% endif %}"
-             href="{{ url_for('document_detail', doc_id=doc.id, page=p, highlight=selected_field) }}">Page {{ p }}</a>
-        {% endfor %}
-      </div>
-      {% endif %}
-    </div>
-
-    <details class="card card-details detail-card">
-      <summary class="card-summary">
-        <span>Extracted Details</span>
-        <span class="muted">{{ fields|length }} fields</span>
-      </summary>
-      <div class="table-scroll">
-        {% if not fields %}
-          <p class="muted empty-pad">No details extracted yet.</p>
-        {% else %}
-        <table>
-          <thead><tr><th>Field</th><th>Value</th><th>OK</th><th>Page</th></tr></thead>
-          <tbody>
-            {% for fld in fields %}
-            <tr>
-              <td>
-                <strong>{{ fld.label|friendly_field }}</strong>
-                <span class="doc-file">{{ fld.evidence }}</span>
-              </td>
-              <td>{{ fld.value }}</td>
-              <td>
-                {% if fld.verified %}<span class="badge badge-ok">Yes</span>{% else %}<span class="badge badge-bad">No</span>{% endif %}
-              </td>
-              <td>
-                {% if fld.location and fld.page and not fld.is_iban %}
-                  <a class="btn btn-sm" href="{{ url_for('document_detail', doc_id=doc.id, page=fld.page, highlight=fld.key) }}">p{{ fld.page }}</a>
-                {% else %}
-                  <span class="muted">-</span>
-                {% endif %}
-              </td>
-            </tr>
-            {% endfor %}
-          </tbody>
-        </table>
-        {% endif %}
-      </div>
-    </details>
-
-    <details class="card card-details detail-card">
-      <summary class="card-summary">
-        <span>Automatic Checks</span>
+        <span>Details &amp; Checks</span>
         <span class="check-summary-strip mb-0">
           <span class="badge badge-ok">{{ check_counts.passed }} Passed</span>
           {% if check_counts.failed %}<span class="badge badge-bad">{{ check_counts.failed }} Failed</span>{% endif %}
           {% if check_counts.not_run %}<span class="badge badge-muted">{{ check_counts.not_run }} Skipped</span>{% endif %}
         </span>
       </summary>
+      {% if fields %}
+      <div class="table-scroll mb-1">
+        <table>
+          <thead><tr><th>Field</th><th>Value</th><th>OK</th></tr></thead>
+          <tbody>
+            {% for fld in fields %}
+            <tr>
+              <td><strong>{{ fld.label|friendly_field }}</strong></td>
+              <td>{{ fld.value }}</td>
+              <td>{% if fld.verified %}<span class="badge badge-ok">Yes</span>{% else %}<span class="badge badge-bad">No</span>{% endif %}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% endif %}
       <div class="table-scroll">
         <table>
-          <thead><tr><th>Check</th><th>Result</th><th>Expected</th><th>Found</th></tr></thead>
+          <thead><tr><th>Check</th><th>Result</th><th>Detail</th></tr></thead>
           <tbody>
             {% for c in checks %}
             <tr>
@@ -584,8 +522,7 @@
                 {% elif c.status == 'FAILED' %}<span class="badge badge-bad">Failed</span>
                 {% else %}<span class="badge badge-muted">Skipped</span>{% endif %}
               </td>
-              <td>{{ c.expected|plain_english }}</td>
-              <td>{{ c.found|plain_english }}</td>
+              <td>{{ (c.found or c.detail)|plain_english }}</td>
             </tr>
             {% endfor %}
           </tbody>

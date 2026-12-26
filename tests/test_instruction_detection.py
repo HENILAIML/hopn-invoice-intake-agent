@@ -304,14 +304,10 @@ def test_one_way_llm_guard_and_ui_quote_display(tmp_path: Path) -> None:
     # 4. Detail page displays the suspicious quote prominently & hides Approve button
     app = create_app(
         settings=Settings(db_path=db, outbox_dir=outbox, hold_dir=hold, mongodb_uri=""),
-        users={"alice": {"password_hash": generate_password_hash("pw"), "role": "approver"}},
         secret_key="guard-ui-key",
     )
     app.config["TESTING"] = True
     c = app.test_client()
-    lp = c.get("/login").get_data(as_text=True)
-    tok = re.search(r'name="csrf_token"\s+value="([^"]+)"', lp).group(1)
-    c.post("/login", data={"csrf_token": tok, "username": "alice", "password": "pw"})
 
     html2 = c.get(f"/documents/{r2['document_id']}").get_data(as_text=True)
     assert "suspicious instruction quote:" in html2.lower()

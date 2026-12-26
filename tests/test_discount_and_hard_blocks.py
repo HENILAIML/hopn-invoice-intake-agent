@@ -12,7 +12,6 @@ from pathlib import Path
 
 import fitz
 import pytest
-from werkzeug.security import generate_password_hash
 
 from src.approval import ApprovalError, decide_document_override, get_payment_hard_blocks
 from src.checks import CheckResult, ChecksSummary, run_all_checks
@@ -83,13 +82,6 @@ class _FixedExt:
             elapsed_ms=1,
             attempts=1,
         )
-
-
-def _login(client, username: str, password: str) -> None:
-    page = client.get("/login").get_data(as_text=True)
-    import re
-    tok = re.search(r'name="csrf_token"\s+value="([^"]+)"', page).group(1)
-    client.post("/login", data={"csrf_token": tok, "username": username, "password": password}, follow_redirects=True)
 
 
 def _csrf(html: str) -> str:
@@ -427,12 +419,10 @@ def test_hard_blocks_refuse_on_server_and_hide_approve_button(tmp_path: Path) ->
 
     app = create_app(
         settings=Settings(db_path=db_path, outbox_dir=outbox, hold_dir=hold, mongodb_uri=""),
-        users={"alice": {"password_hash": generate_password_hash("pw"), "role": "approver"}},
         secret_key="test-key",
     )
     app.config["TESTING"] = True
     c = app.test_client()
-    _login(c, "alice", "pw")
 
     for label, doc_id in [
         ("credit_note", id_credit),

@@ -9,26 +9,18 @@
 <body>
   <div class="topbar-accent" aria-hidden="true"></div>
   <header class="topbar">
-    <a class="brand-wrap" href="{{ url_for('reports') if session.get('user') else url_for('login') }}">
+    <a class="brand-wrap" href="{{ url_for('reports') }}">
       <span class="brand-mark" aria-hidden="true">H</span>
       <span>
         <span class="brand">HOPn Intake</span>
         <span class="brand-sub">AI reads &middot; Python checks &middot; You approve</span>
       </span>
     </a>
-    {% if session.get('user') %}
     <nav class="nav" aria-label="Main navigation">
       <a class="nav-link {% if request.endpoint == 'reports' %}is-active{% endif %}" href="{{ url_for('reports') }}">Reports</a>
       <a class="nav-link {% if request.endpoint == 'index' %}is-active{% endif %}" href="{{ url_for('index') }}">Documents</a>
       <a class="nav-link {% if request.endpoint == 'audit' %}is-active{% endif %}" href="{{ url_for('audit') }}">Activity Log</a>
-      <span class="nav-sep" aria-hidden="true"></span>
-      <span class="nav-user"><strong>{{ session['user'] }}</strong> &middot; {{ session['role'] }}</span>
-      <form method="post" action="{{ url_for('logout') }}">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <button class="btn btn-sm" type="submit">Log out</button>
-      </form>
     </nav>
-    {% endif %}
   </header>
 
   <main class="container">
