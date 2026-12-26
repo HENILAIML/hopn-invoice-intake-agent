@@ -20,13 +20,21 @@ from src.schemas import (
 )
 
 # Strict first-matching-rule-wins order:
-# 1. REJECTED: duplicate bill, invalid IBAN, or IBAN belonging to another supplier.
-# 2. NEEDS REVIEW: changed IBAN / bank letter, hidden/suspicious instructions, wrong math /
-#    conflicting totals, reused invoice number with changed details, missing/unclear data,
-#    credit notes, zero/negative totals, unsupported currency, or any skipped/failed check.
-# 3. READY TO PAY: saved vendor with matching IBAN and all checks passed, OR a new vendor
-#    with a valid unused IBAN and all other checks passed ("New Vendor - Not Verified").
+# 1. REJECTED: prompt injection (visible or hidden instructions to AI/reviewer/system).
+# 2. REJECTED: duplicate bill (same file, or same vendor + invoice number with same details).
+# 3. REJECTED: bad bank account (invalid IBAN or IBAN belonging to another vendor).
+# 4. NEEDS REVIEW: IBAN change (bank-change letter or saved vendor with different IBAN).
+# 5. NEEDS REVIEW: any other problem (wrong tax/total, missing/unclear data, invalid dates,
+#    same number with changed details, credit note, non-EUR, or a check that could not run).
+# 6. PENDING (New Vendor - Not Verified): new vendor with valid unused IBAN, all checks pass.
+# 7. READY TO PAY: saved vendor with matching IBAN, all checks pass.
 PRIORITY_RULES: list[tuple[set[str], str, str, str]] = [
+    (
+        {"hidden_text", "instruction_to_reader"},
+        "REJECT",
+        "REJECTED",
+        "Rejected because prompt injection or hidden instructions were found in the document.",
+    ),
     (
         {"confirmed_duplicate"},
         "REJECT",
@@ -43,19 +51,19 @@ PRIORITY_RULES: list[tuple[set[str], str, str, str]] = [
         {"shared_iban_other_supplier"},
         "REJECT",
         "REJECTED",
-        "Rejected because this bank account (IBAN) already belongs to another supplier.",
-    ),
-    (
-        {"hidden_text", "instruction_to_reader"},
-        "FLAG_AS_SUSPICIOUS",
-        "FLAGGED",
-        "Needs review because hidden or suspicious instructions were found in the document.",
+        "Rejected because this bank account (IBAN) already belongs to another vendor.",
     ),
     (
         {"bank_change_announced", "iban_mismatch"},
         "FLAG_AS_SUSPICIOUS",
         "FLAGGED",
         "Needs review because the bank account changed or this letter requests a new IBAN.",
+    ),
+    (
+        {"security_check_unavailable"},
+        "FLAG_AS_SUSPICIOUS",
+        "FLAGGED",
+        "Needs review because the security check could not run.",
     ),
     (
         {"reused_number_diff_amount"},
@@ -205,6 +213,7 @@ def propose_action(extraction: VerifiedExtractionResult, summary: ChecksSummary)
         "future_invoice_date": "the invoice date could not be verified",
         "date_order": "the due date could not be verified",
         "overdue_label": "the overdue status could not be checked",
+        "llm_instruction_guard": "the security check could not run",
     }
     skipped_checks = [c.name for c in summary.checks if c.status == "NOT_RUN"]
     if skipped_checks:
@@ -230,9 +239,9 @@ def propose_action(extraction: VerifiedExtractionResult, summary: ChecksSummary)
             overdue_days=summary.overdue_days,
         )
 
-    # Rule 3: Ready to Pay (saved vendor with matching IBAN, OR new vendor with valid unused IBAN).
+    # Rule 6: Pending (new vendor with valid unused IBAN) vs Rule 7: Ready to Pay (saved vendor).
     if summary.is_new_vendor or "unknown_supplier" in codes:
-        reason = "Ready to pay: new vendor with a valid unused IBAN — verify via a trusted contact before approving."
+        reason = "Pending: New Vendor - Not Verified — confirm via a trusted contact before approving."
     elif summary.overdue:
         reason = f"Ready to pay: all checks passed (overdue by {summary.overdue_days} days)."
     else:

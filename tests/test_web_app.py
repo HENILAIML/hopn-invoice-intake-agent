@@ -1041,6 +1041,7 @@ def test_eight_status_tabs_exact_counts_and_transitions(
     expected_labels = [
         "All",
         "Ready to Pay",
+        "Pending",
         "Needs Review",
         "Rejected",
         "Approved",
@@ -1050,6 +1051,7 @@ def test_eight_status_tabs_exact_counts_and_transitions(
     assert tabs == {
         "All": 4,
         "Ready to Pay": 1,
+        "Pending": 0,
         "Needs Review": 2,
         "Rejected": 1,
         "Approved": 0,
@@ -1100,11 +1102,24 @@ def test_eight_status_tabs_exact_counts_and_transitions(
     assert tabs_after == {
         "All": 4,
         "Ready to Pay": 0,
+        "Pending": 0,
         "Needs Review": 2,
         "Rejected": 1,
         "Approved": 0,
         "Paid": 1,
     }
+    # Verify Reports page shows exact matching status counts
+    rep_html = client.get("/reports").get_data(as_text=True)
+    for lbl, expected_cnt in (
+        ("Ready to Pay", 0),
+        ("Pending", 0),
+        ("Needs Review", 2),
+        ("Rejected", 1),
+        ("Approved", 0),
+        ("Paid", 1),
+    ):
+        assert f'<span class="hbar-name">{lbl}</span>' in rep_html
+        assert f'<span class="hbar-val">{expected_cnt} (' in rep_html
     assert "03_duplicate_supplier_a.pdf" in client.get("/?status=REJECTED").get_data(as_text=True)
     assert "05_bank_change_letter_supplier_a.pdf" in client.get("/?status=ON_HOLD").get_data(as_text=True)
     assert "04_bad_arithmetic_supplier_a.pdf" in client.get("/?status=AWAITING_SUPPLIER").get_data(as_text=True)

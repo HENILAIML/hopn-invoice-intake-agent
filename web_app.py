@@ -552,6 +552,8 @@ def create_app(
         "reused_number_diff_amount": "Reused Number (Different Amount)",
         "instruction_to_reader": "Suspicious Instructions",
         "instruction_phrase": "Suspicious Instructions",
+        "security_check_unavailable": "Security Check Could Not Run",
+        "llm_instruction_guard": "AI Security Check",
         "arithmetic_mismatch": "Totals Do Not Match",
         "conflicting_totals": "Two Different Totals",
         "bad_date_order": "Due Date Before Invoice Date",
@@ -656,6 +658,7 @@ def create_app(
         ("uncertain_required_field", "unclear required value"),
         ("unverified_evidence", "could not confirm quote"),
         ("instruction_to_reader", "suspicious instructions"),
+        ("security_check_unavailable", "security check could not run"),
         ("hidden_text", "hidden text"),
         ("audit_log", "Activity Log"),
         ("trusted_suppliers", "trusted supplier list"),
@@ -813,6 +816,84 @@ def create_app(
         flash("Signed out.", "info")
         return redirect(url_for("login"))
 
+    def _compute_due_meta(doc: dict[str, Any]) -> dict[str, Any]:
+        """Compute plain-English due date text, urgency tone, and sort key (most urgent first)."""
+        due_raw = (doc.get("due_date_iso") or "").strip()
+        if not due_raw:
+            return {"due_label": "", "due_tone": "none", "due_days_delta": None, "due_sort_key": (1, 999999, doc.get("id", 0))}
+        try:
+            due_dt = date.fromisoformat(due_raw)
+        except ValueError:
+            return {"due_label": "Invalid due date", "due_tone": "overdue", "due_days_delta": None, "due_sort_key": (1, 999998, doc.get("id", 0))}
+        ref_raw = (doc.get("as_of_date") or "").strip()
+        try:
+            ref_dt = date.fromisoformat(ref_raw) if ref_raw else date.today()
+        except ValueError:
+            ref_dt = date.today()
+        delta = (due_dt - ref_dt).days
+        if delta < 0:
+            days = abs(delta)
+            label = f"{days} day overdue" if days == 1 else f"{days} days overdue"
+            tone = "overdue"
+        elif delta == 0:
+            label = "Due today"
+            tone = "soon"
+        else:
+            label = f"Due in {delta} day" if delta == 1 else f"Due in {delta} days"
+            tone = "soon" if delta <= 7 else "normal"
+        return {"due_label": label, "due_tone": tone, "due_days_delta": delta, "due_sort_key": (0, delta, doc.get("id", 0))}
+
+    def _annotate_and_bucket_docs(docs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, int]]:
+        """Assign every document to EXACTLY ONE tab bucket shared by Documents and Reports."""
+        needs_review_statuses = {"FLAGGED", "NEEDS_CLARIFICATION", "FAILED", "ON_HOLD", "AWAITING_SUPPLIER"}
+        approved_group_statuses = {"APPROVED", "APPROVED_FOR_PAYMENT"}
+        for d in docs:
+            st = d["status"]
+            d["payment_verified"] = False
+            d["is_new_vendor"] = False
+            d.update(_compute_due_meta(d))
+            if st in approved_group_statuses:
+                full = get_document(cfg.db_path, d["id"])
+                if full is not None:
+                    d["payment_verified"] = is_payment_verified(full, cfg.outbox_dir)
+                d["bucket"] = "PAID" if d["payment_verified"] else "APPROVED"
+            elif st == "PENDING_APPROVAL":
+                full = get_document(cfg.db_path, d["id"])
+                if full is not None:
+                    c_data = json.loads(full["checks_json"]) if full.get("checks_json") else {}
+                    d["is_new_vendor"] = bool(c_data.get("is_new_vendor")) or any(
+                        f.get("code") == "unknown_supplier" and not f.get("resolved")
+                        for f in (full.get("findings") or [])
+                    )
+                d["bucket"] = "PENDING" if d["is_new_vendor"] else "READY_TO_PAY"
+            elif st == "REJECTED":
+                d["bucket"] = "REJECTED"
+            else:
+                d["bucket"] = "NEEDS_REVIEW"
+
+        counts = {
+            "total": len(docs),
+            "READY_TO_PAY": sum(1 for d in docs if d["bucket"] == "READY_TO_PAY"),
+            "PENDING": sum(1 for d in docs if d["bucket"] == "PENDING"),
+            "PENDING_APPROVAL": sum(1 for d in docs if d["status"] == "PENDING_APPROVAL"),
+            "FLAGGED": sum(1 for d in docs if d["status"] == "FLAGGED"),
+            "NEEDS_CLARIFICATION": sum(1 for d in docs if d["status"] == "NEEDS_CLARIFICATION"),
+            "FAILED": sum(1 for d in docs if d["status"] == "FAILED"),
+            "NEEDS_REVIEW": sum(1 for d in docs if d["bucket"] == "NEEDS_REVIEW"),
+            "ON_HOLD": sum(1 for d in docs if d["status"] == "ON_HOLD"),
+            "AWAITING_SUPPLIER": sum(1 for d in docs if d["status"] == "AWAITING_SUPPLIER"),
+            "APPROVED": sum(1 for d in docs if d["bucket"] == "APPROVED"),
+            "PAID": sum(1 for d in docs if d["bucket"] == "PAID"),
+            "REJECTED": sum(1 for d in docs if d["bucket"] == "REJECTED"),
+            "OVERDUE": sum(1 for d in docs if d.get("overdue") or d.get("due_tone") == "overdue"),
+            "DECIDED": sum(
+                1
+                for d in docs
+                if d["status"] in (approved_group_statuses | {"ON_HOLD", "AWAITING_SUPPLIER", "REJECTED"})
+            ),
+        }
+        return docs, counts
+
     @app.route("/")
     @_require_login
     def index():
@@ -824,65 +905,29 @@ def create_app(
         overdue_filter = (request.args.get("overdue") or "").strip()
         issue_date_filter = (request.args.get("issue_date") or "").strip()
 
-        needs_review_statuses = {"FLAGGED", "NEEDS_CLARIFICATION", "FAILED", "ON_HOLD", "AWAITING_SUPPLIER"}
-        approved_group_statuses = {"APPROVED", "APPROVED_FOR_PAYMENT"}
-
-        # Compute payment verification once per approved doc and new-vendor badge for Ready to Pay.
-        for d in all_docs:
-            st = d["status"]
-            d["payment_verified"] = False
-            d["is_new_vendor"] = False
-            if st in approved_group_statuses:
-                full = get_document(cfg.db_path, d["id"])
-                if full is not None:
-                    d["payment_verified"] = is_payment_verified(full, cfg.outbox_dir)
-            elif st == "PENDING_APPROVAL":
-                full = get_document(cfg.db_path, d["id"])
-                if full is not None:
-                    c_data = json.loads(full["checks_json"]) if full.get("checks_json") else {}
-                    d["is_new_vendor"] = bool(c_data.get("is_new_vendor")) or any(
-                        f.get("code") == "unknown_supplier" and not f.get("resolved")
-                        for f in (full.get("findings") or [])
-                    )
-
-        # Every document belongs to EXACTLY ONE status tab (plus All).
-        # Suggested actions (e.g. proposed REJECT / FLAG_AS_SUSPICIOUS) stay in Needs Review
-        # until a human explicitly confirms them.
-        counts = {
-            "total": len(all_docs),
-            "PENDING_APPROVAL": sum(1 for d in all_docs if d["status"] == "PENDING_APPROVAL"),
-            "FLAGGED": sum(1 for d in all_docs if d["status"] == "FLAGGED"),
-            "NEEDS_CLARIFICATION": sum(1 for d in all_docs if d["status"] == "NEEDS_CLARIFICATION"),
-            "FAILED": sum(1 for d in all_docs if d["status"] == "FAILED"),
-            "NEEDS_REVIEW": sum(1 for d in all_docs if d["status"] in needs_review_statuses),
-            "ON_HOLD": sum(1 for d in all_docs if d["status"] == "ON_HOLD"),
-            "AWAITING_SUPPLIER": sum(1 for d in all_docs if d["status"] == "AWAITING_SUPPLIER"),
-            "APPROVED": sum(
-                1 for d in all_docs if d["status"] in approved_group_statuses and not d["payment_verified"]
-            ),
-            "PAID": sum(
-                1 for d in all_docs if d["status"] in approved_group_statuses and d["payment_verified"]
-            ),
-            "REJECTED": sum(1 for d in all_docs if d["status"] == "REJECTED"),
-            "OVERDUE": sum(1 for d in all_docs if d.get("overdue")),
-            "DECIDED": sum(
-                1
-                for d in all_docs
-                if d["status"] in (approved_group_statuses | {"ON_HOLD", "AWAITING_SUPPLIER", "REJECTED"})
-            ),
-        }
+        all_docs, counts = _annotate_and_bucket_docs(all_docs)
 
         filtered = []
         for d in all_docs:
             st = d["status"]
-            if status_filter == "NEEDS_REVIEW":
-                if st not in needs_review_statuses:
+            bucket = d["bucket"]
+            if status_filter in ("READY_TO_PAY", "PENDING_APPROVAL"):
+                if bucket != "READY_TO_PAY":
+                    continue
+            elif status_filter == "PENDING":
+                if bucket != "PENDING":
+                    continue
+            elif status_filter == "NEEDS_REVIEW":
+                if bucket != "NEEDS_REVIEW":
                     continue
             elif status_filter == "APPROVED":
-                if not (st in approved_group_statuses and not d["payment_verified"]):
+                if bucket != "APPROVED":
                     continue
             elif status_filter == "PAID":
-                if not (st in approved_group_statuses and d["payment_verified"]):
+                if bucket != "PAID":
+                    continue
+            elif status_filter == "REJECTED":
+                if bucket != "REJECTED":
                     continue
             elif status_filter == "ON_HOLD":
                 if st != "ON_HOLD":
@@ -896,15 +941,20 @@ def create_app(
                 continue
             if supplier_filter and (d["supplier_name"] or "").lower() != supplier_filter.lower():
                 continue
-            if overdue_filter == "1" and not d.get("overdue"):
+            if overdue_filter == "1" and not (d.get("overdue") or d.get("due_tone") == "overdue"):
                 continue
             if issue_date_filter and (d.get("invoice_date_iso") or "") != issue_date_filter:
                 continue
             filtered.append(d)
 
+        # Sort most urgent due date first (overdue -> due today -> soonest due -> undated).
+        filtered.sort(key=lambda x: x["due_sort_key"])
+
         empty_messages = {
             "": "No documents yet. Upload a PDF to get started.",
-            "PENDING_APPROVAL": "No documents are ready to pay right now.",
+            "READY_TO_PAY": "No saved-vendor documents are ready to pay right now.",
+            "PENDING_APPROVAL": "No saved-vendor documents are ready to pay right now.",
+            "PENDING": "No new-vendor documents are waiting for verification right now.",
             "NEEDS_REVIEW": "Nothing needs review right now. Everything looks clear!",
             "ON_HOLD": "No documents are on hold right now.",
             "AWAITING_SUPPLIER": "Not waiting on any suppliers right now.",
@@ -1165,6 +1215,11 @@ def create_app(
         missing_payment_fields = get_missing_payment_fields(doc)
         payment_hard_blocks = get_payment_hard_blocks(cfg.db_path, doc_id)
         payment_verified = is_payment_verified(doc, cfg.outbox_dir)
+        due_meta = _compute_due_meta(doc)
+        has_security_outage = any(
+            f.get("code") == "security_check_unavailable" and not f.get("resolved")
+            for f in masked_findings
+        )
         _conn = connect(cfg.db_path)
         try:
             payment_file_exists = has_existing_payment_instruction(_conn, doc_id, cfg.outbox_dir)
@@ -1199,6 +1254,8 @@ def create_app(
             has_iban_change_flow=has_iban_change_flow,
             has_unknown_supplier=has_unknown_supplier,
             is_new_vendor=is_new_vendor,
+            due_meta=due_meta,
+            has_security_outage=has_security_outage,
             iban_field_label=iban_field_label,
             old_trusted_iban_masked=old_trusted_iban_masked,
             verified_iban_masked=mask_iban(verified_iban) if verified_iban else None,
@@ -1707,7 +1764,7 @@ def create_app(
 
     def _build_monthly_report(selected_month: str = "") -> dict[str, Any]:
         """Aggregate read-only monthly, status, and supplier analytics from SQLite documents."""
-        docs = list_documents(cfg.db_path)
+        docs, _all_counts = _annotate_and_bucket_docs(list_documents(cfg.db_path))
         all_months: set[str] = set()
         for d in docs:
             src_date = (d.get("invoice_date_iso") or d.get("created_at") or "")[:7]
@@ -1770,23 +1827,24 @@ def create_app(
             r["spend_str"] = f"{r['spend_total']:.2f}"
             r["approved_spend_str"] = f"{r['approved_spend']:.2f}"
 
-        # Status breakdown + exact SVG donut segments (r=42 -> circumference ~263.89; covers 100% of statuses)
+        # Status breakdown using the EXACT same 6 mutually exclusive buckets as Documents tabs.
         status_groups = [
-            (("PENDING_APPROVAL",), "Ready to Pay", "tone-orange", "#ea580c"),
-            (("APPROVED", "APPROVED_FOR_PAYMENT"), "Approved / Paid", "tone-blue", "#2563eb"),
-            (("FLAGGED", "NEEDS_CLARIFICATION", "FAILED"), "Needs Review", "tone-red", "#dc2626"),
-            (("ON_HOLD", "AWAITING_SUPPLIER"), "On Hold", "tone-amber", "#d97706"),
-            (("REJECTED",), "Rejected", "tone-slate", "#64748b"),
+            ("READY_TO_PAY", "Ready to Pay", "tone-blue", "#2563eb"),
+            ("PENDING", "Pending", "tone-amber", "#d97706"),
+            ("NEEDS_REVIEW", "Needs Review", "tone-orange", "#ea580c"),
+            ("REJECTED", "Rejected", "tone-red", "#dc2626"),
+            ("APPROVED", "Approved", "tone-indigo", "#4f46e5"),
+            ("PAID", "Paid", "tone-slate", "#1e3a8a"),
         ]
         total_active = len(active_docs)
         circumference = 263.89
         offset_acc = 0.0
         status_bars = []
         donut_segments = []
-        for codes, lbl, tone, color in status_groups:
-            cnt = sum(1 for d in active_docs if (d.get("status") or "") in codes)
+        for bucket_key, lbl, tone, color in status_groups:
+            cnt = sum(1 for d in active_docs if d.get("bucket") == bucket_key)
             pct = round((cnt / total_active) * 100) if total_active else 0
-            status_bars.append({"code": codes[0], "label": lbl, "count": cnt, "pct": pct, "tone": tone, "color": color})
+            status_bars.append({"code": bucket_key, "label": lbl, "count": cnt, "pct": pct, "tone": tone, "color": color})
             if cnt > 0 and total_active > 0:
                 seg_len = (cnt / total_active) * circumference
                 donut_segments.append({

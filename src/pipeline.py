@@ -9,12 +9,15 @@ from pathlib import Path
 from typing import Any
 
 from src.checks import (
+    CheckResult,
+    Finding,
     normalize_invoice_number,
     normalize_supplier_name,
     parse_date_strict,
     parse_decimal,
     run_all_checks,
 )
+from src.instruction_guard import GeminiInstructionGuard, InstructionGuard
 from src.config import Settings, redact_secrets
 from src.db import (
     append_audit,
@@ -40,6 +43,7 @@ def process_document(
     as_of: date,
     settings: Settings | None = None,
     mongo_logger: MongoRunLogger | None = None,
+    instruction_guard: InstructionGuard | None = None,
 ) -> dict[str, Any]:
     """Process a single PDF through Intake -> Read -> Extract -> Prove -> Check -> Propose -> Audit."""
     init_db(db_path)
@@ -171,6 +175,65 @@ def process_document(
             earlier_documents=earlier_docs,
             as_of=as_of,
         )
+        # Second-layer one-way LLM instruction check (can ONLY add a warning; never clears/approves/pays).
+        active_guard = instruction_guard
+        if active_guard is None and extractor.mode == "LIVE" and cfg.has_gemini_key():
+            active_guard = GeminiInstructionGuard(cfg)
+        if active_guard is not None:
+            hidden_join = "\n".join(sp.text for sp in doc_read.hidden_spans)
+            all_sec_text = "\n\n".join(
+                chunk for chunk in (doc_read.visible_text_for_model, doc_read.extra_security_text, hidden_join) if chunk
+            )
+            verdict = active_guard.check(all_sec_text)
+            if verdict is None or verdict.errored:
+                err_reason = (verdict.reason if verdict and verdict.reason else "Security check could not run.")
+                summary.checks.append(
+                    CheckResult(
+                        name="llm_instruction_guard",
+                        status="NOT_RUN",
+                        expected="No instructions to reader/system/AI",
+                        found="Unavailable",
+                        detail=err_reason,
+                    )
+                )
+                if not any(f.code == "security_check_unavailable" for f in summary.findings):
+                    summary.findings.append(
+                        Finding(
+                            code="security_check_unavailable",
+                            severity="high",
+                            category="security",
+                            message="Security check could not run. Sent to Needs Review for safety.",
+                            evidence=None,
+                        )
+                    )
+            elif verdict.flagged:
+                summary.checks.append(
+                    CheckResult(
+                        name="llm_instruction_guard",
+                        status="FAILED",
+                        expected="No instructions to reader/system/AI",
+                        found=(verdict.quote or verdict.reason)[:160],
+                        detail=verdict.reason,
+                    )
+                )
+                if not any(f.code == "instruction_to_reader" for f in summary.findings):
+                    summary.findings.append(
+                        Finding(
+                            code="instruction_to_reader",
+                            severity="high",
+                            category="security",
+                            message=f"Security check flagged suspicious instruction: {verdict.reason}",
+                            evidence=verdict.quote,
+                        )
+                    )
+            else:
+                summary.checks.append(
+                    CheckResult(
+                        name="llm_instruction_guard",
+                        status="PASSED",
+                        detail=verdict.reason,
+                    )
+                )
         proposal = propose_action(verified, summary)
         findings_dicts = [f.to_dict() for f in summary.findings]
 

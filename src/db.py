@@ -449,7 +449,7 @@ def list_documents(db_path: Path) -> list[dict[str, Any]]:
             """
             SELECT id, filename, COALESCE(display_name, filename) AS display_name,
                    document_type, status, proposed_action, proposal_reason,
-                   confidence, overdue, overdue_days, supplier_name,
+                   confidence, overdue, overdue_days, as_of_date, supplier_name,
                    invoice_number, invoice_date_iso, due_date_iso, currency, total, decided_action, decided_by,
                    error_message, created_at
             FROM documents

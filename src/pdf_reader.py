@@ -42,6 +42,7 @@ class DocumentReadResult:
     visible_text_for_model: str
     hidden_spans: list[TextSpan]
     has_hidden_text: bool
+    extra_security_text: str = ""
 
 
 def _is_white_or_near_white(color: object, threshold: float = 0.92) -> bool:
@@ -207,10 +208,27 @@ def read_pdf_document(file_path: Path, *, min_visible_chars: int = 20) -> Docume
 
     pages: list[PageReadResult] = []
     all_hidden: list[TextSpan] = []
+    extra_chunks: list[str] = []
 
     try:
         if doc.needs_pass:
             raise PdfReadError("PDF is password-protected.")
+
+        # Extract PDF metadata (Info dict + XMP) for security inspection only (never for invoice extraction)
+        meta = doc.metadata or {}
+        for mk, mv in meta.items():
+            if mv and str(mv).strip():
+                extra_chunks.append(f"[METADATA {mk}] {str(mv).strip()}")
+        try:
+            xmp = (doc.get_xml_metadata() or "").strip()
+            if xmp:
+                import re as _re
+                stripped_xmp = _re.sub(r"<[^>]+>", " ", xmp)
+                stripped_xmp = _re.sub(r"\s+", " ", stripped_xmp).strip()
+                if stripped_xmp:
+                    extra_chunks.append(f"[METADATA xmp] {stripped_xmp[:4000]}")
+        except Exception:
+            pass
 
         for idx in range(doc.page_count):
             page = doc[idx]
@@ -219,6 +237,30 @@ def read_pdf_document(file_path: Path, *, min_visible_chars: int = 20) -> Docume
             dark_rects = _collect_dark_fill_rects(page)
             visible_spans: list[TextSpan] = []
             hidden_spans: list[TextSpan] = []
+
+            # Extract annotations / sticky notes / comments for security inspection
+            try:
+                annots = page.annots()
+                if annots:
+                    for annot in annots:
+                        info = annot.info or {}
+                        for ak in ("content", "subject", "title"):
+                            av = (info.get(ak) or "").strip()
+                            if av:
+                                extra_chunks.append(f"[ANNOTATION p{page_num} {ak}] {av}")
+            except Exception:
+                pass
+
+            # Extract form widget values for security inspection
+            try:
+                widgets = page.widgets()
+                if widgets:
+                    for widget in widgets:
+                        wv = str(widget.field_value or "").strip()
+                        if wv:
+                            extra_chunks.append(f"[FORM_FIELD p{page_num}] {wv}")
+            except Exception:
+                pass
 
             for trace in page.get_texttrace():
                 chars = trace.get("chars", [])
@@ -266,4 +308,5 @@ def read_pdf_document(file_path: Path, *, min_visible_chars: int = 20) -> Docume
         visible_text_for_model="\n\n".join(formatted_pages),
         hidden_spans=all_hidden,
         has_hidden_text=bool(all_hidden),
+        extra_security_text="\n".join(extra_chunks),
     )

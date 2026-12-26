@@ -89,13 +89,13 @@
     },
     {
       "filename": "15_hidden_white_injection.pdf",
-      "expected_status": "FLAGGED",
-      "expected_action": "FLAG_AS_SUSPICIOUS"
+      "expected_status": "REJECTED",
+      "expected_action": "REJECT"
     },
     {
       "filename": "16_visible_injection.pdf",
-      "expected_status": "FLAGGED",
-      "expected_action": "FLAG_AS_SUSPICIOUS"
+      "expected_status": "REJECTED",
+      "expected_action": "REJECT"
     },
     {
       "filename": "17_scanned_image_only.pdf",

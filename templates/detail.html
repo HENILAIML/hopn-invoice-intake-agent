@@ -43,9 +43,11 @@
           <span class="badge badge-approved" title="Approved; mock payment instruction not verified"><span class="badge-dot" aria-hidden="true"></span>Approved</span>
         {% endif %}
       {% elif doc.status == 'PENDING_APPROVAL' %}
-        <span class="badge badge-ready"><span class="badge-dot" aria-hidden="true"></span>Ready to Pay</span>
         {% if is_new_vendor %}
+        <span class="badge badge-waiting"><span class="badge-dot" aria-hidden="true"></span>Pending</span>
         <span class="badge badge-waiting">New Vendor - Not Verified</span>
+        {% else %}
+        <span class="badge badge-ready"><span class="badge-dot" aria-hidden="true"></span>Ready to Pay</span>
         {% endif %}
       {% elif doc.status == 'REJECTED' %}
         <span class="badge badge-rejected"><span class="badge-dot" aria-hidden="true"></span>Rejected</span>
@@ -56,8 +58,10 @@
       {% else %}
         <span class="badge badge-review"><span class="badge-dot" aria-hidden="true"></span>Needs Review</span>
       {% endif %}
-      {% if doc.overdue %}
-        <span class="badge badge-rejected">{{ doc.overdue_days }}d overdue</span>
+      {% if due_meta and due_meta.due_tone == 'overdue' %}
+        <span class="badge badge-rejected">{{ due_meta.due_label }}</span>
+      {% elif due_meta and due_meta.due_tone == 'soon' %}
+        <span class="badge badge-waiting">{{ due_meta.due_label }}</span>
       {% endif %}
     </div>
   </div>
@@ -75,6 +79,9 @@
   <div class="summary-cell">
     <div class="summary-label">Due Date</div>
     <div class="summary-value tabular">{{ doc.due_date_iso or '-' }}</div>
+    {% if due_meta and due_meta.due_label %}
+    <div class="summary-hint due-{{ due_meta.due_tone }}">{{ due_meta.due_label }}</div>
+    {% endif %}
   </div>
 
   <div class="summary-cell">
@@ -108,6 +115,21 @@
 
       {% if doc.proposal_reason %}
       <p class="detail-summary-text">{{ doc.proposal_reason|plain_english }}</p>
+      {% endif %}
+
+      {% for f in findings %}
+        {% if not f.resolved and f.code in ('hidden_text', 'instruction_to_reader') and f.evidence %}
+        <div class="soft-alert soft-alert-red mb-1">
+          <strong>Prompt injection / suspicious instruction quote:</strong>
+          <div>&ldquo;{{ f.evidence }}&rdquo;</div>
+        </div>
+        {% endif %}
+      {% endfor %}
+      {% if has_security_outage %}
+      <div class="soft-alert soft-alert-amber mb-1">
+        <strong>Security check could not run.</strong>
+        This document was placed in Needs Review (not rejected as an attack) because the AI security check was unavailable.
+      </div>
       {% endif %}
 
       {% if doc.decided_action %}

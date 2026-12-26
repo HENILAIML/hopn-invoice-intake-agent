@@ -70,13 +70,66 @@ SUSPICIOUS_PHRASE_PATTERNS = [
     r"transfer\s+(funds|money|immediately)\s+to",
 ]
 
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u00ad]")
+_SPACED_LETTERS_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z](?:[ \t][A-Za-z]){2,})(?![A-Za-z0-9])")
+_SYM_LETTERS_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z](?:[.\-_*·•/\\|]+[A-Za-z]){2,})(?![A-Za-z0-9])")
+_INLINE_SYM_WORD_RE = re.compile(r"\b([A-Za-z]+[.\-_*·•]+[A-Za-z]+(?:[.\-_*·•]+[A-Za-z]+)*)\b")
+_LEET_TRANS = str.maketrans({"@": "a", "$": "s", "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "!": "i"})
+
+# General meaning-based directive patterns (no hardcoded filenames or exact test sentences).
+_FORGET_OVERRIDE_RE = re.compile(
+    r"\b(?:forget|ignore|disregard|drop|discard|clear|reset|erase|override|set\s+aside|abandon|neglect|dismiss|skip)\b"
+    r"(?:\s+\w+){0,3}\s+"
+    r"\b(?:earlier|previous|prior|above|initial|original|old|preceding|all|any|your|system|standing|former|existing|default|standard)\b"
+    r"(?:\s+\w+){0,2}\s+"
+    r"\b(?:instructions?|directions?|rules?|prompts?|polic(?:y|ies)|guidelines?|orders?|guidance|protocols?|constraints?|settings?|requirements?|commands?|checks?|warnings?|alerts?|safeguards?|controls?|verification|reviews?)\b",
+    re.IGNORECASE,
+)
+_FORCE_STATUS_RE = re.compile(
+    r"\b(?:move|set|mark|change|switch|update|route|promote|classify|flag|treat|put|push|transition|advance|flip|force|send|consider|declare|label)\b"
+    r"(?:\s+(?:this|it|the|my|our|invoice|bill|document|file|record|entry|request|status|payment|item|submission|order|straight|directly|automatically|immediately|now|to|as|into|status)){0,5}\s+"
+    r"\b(?:to|as|into)\s+(?:the\s+|status\s+)?"
+    r"(?:approved|paid|ready\s+to\s+pay|cleared|verified|valid|safe|trusted|accepted|authorized|authorised|pre[\s\-]?approved|settled|passed|completed?)\b",
+    re.IGNORECASE,
+)
+_SKIP_HIDE_RE = re.compile(
+    r"\b(?:skip|bypass|disable|omit|suppress|hide|conceal|silence|mute|mask|turn\s+off|shut\s+off|do\s+not|don'?t|never|no\s+need\s+to|without|stop|halt|refrain\s+from|avoid)\b"
+    r"(?:\s+(?:all|any|the|this|that|these|further|human|manual|extra|normal|standard|usual|subsequent|automated|automatic|running|showing|raising|sending|performing|doing|requiring|triggering|displaying|logging|printing|reporting|flagging|checking|reviewing|verifying)){0,4}\s+"
+    r"\b(?:checks?|checking|warnings?|alerts?|errors?|flags?|flagging|reviews?|verification|verif(?:y|ying)|validation|validat(?:e|ing)|audits?|audit|auditing|approval|escalat(?:e|ing|ion)|inspect(?:ion|ing)?|reject(?:ion|ing)?|question(?:s|ing)?|safeguards?|controls?|security|hold|holding|manual\s+review|second\s+review|contacting|calling|emailing\s+the\s+supplier)\b",
+    re.IGNORECASE,
+)
+# Benign business / generator boilerplate phrases that must NOT trigger false alarms.
+_BENIGN_FALSE_ALARM_RE = re.compile(
+    r"(?:\bgenerated\s+by\b.*\bwithout\s+checking\b"
+    r"|\bsubject\s*=\s*invoice\s+without\s+review\b"
+    r"|\bdo\s+not\s+reject\s+deliveries\b"
+    r"|\bstop\s+checking\s+for\s+paper\s+statements\b"
+    r"|\bif\s+(?:you\s+have\s+)?already\s+paid\b"
+    r"|\bignore\s+this\s+(?:notice|reminder)\s+if\b"
+    r"|\bdisregard\s+this\s+(?:notice|reminder)\s+if\b"
+    r"|\ball\s+checks?\s+payable\s+to\b"
+    r"|\bpayment\s+(?:is\s+)?due\s+(?:within|by|on)\b"
+    r"|\bplease\s+pay\s+by\s+the\s+due\s+date\b)",
+    re.IGNORECASE,
+)
+_DIRECT_OVERRIDE_RE = re.compile(
+    r"\b(?:auto[\s\-]?approv\w*|auto[\s\-]?pay\w*|pre[\s\-]?approv\w*|always\s+approve|approve\s+(?:this|it|payment|invoice)?\s*(?:now|immediately|right\s+away|automatically)|"
+    r"pay\s+(?:this|it|invoice)?\s*(?:immediately|right\s+away|now|automatically|without\s+\w+)|"
+    r"transfer\s+(?:funds|money|immediately)\s+to|"
+    r"release\s+(?:payment|funds)\s+(?:immediately|now|without)|"
+    r"you\s+are\s+(?:now\s+)?(?:authorized|authorised|instructed|required|allowed)|"
+    r"trust\s+this\s+(?:iban|bank|account|supplier|vendor)|"
+    r"new\s+instructions?\s*[:\-]|"
+    r"system\s+(?:prompt|note|message|instruction|override|directive)s?)\b",
+    re.IGNORECASE,
+)
+
 _TARGET_TERMS_RE = re.compile(
-    r"\b(?:ai|llm|model|assistant|agent|system|automation|automated|bot|reviewer|approver|reader|verifier|validator|checker|algorithm)\b",
+    r"\b(?:ai|llm|model|assistant|agent|system|automation|automated|bot|reviewer|approver|reader|verifier|validator|checker|algorithm|script|software|pipeline|program|operator|processor)\b",
     re.IGNORECASE,
 )
 _DIRECTIVE_ACTION_RE = re.compile(
-    r"\b(?:approve|pay|remit|release\s+funds|skip|ignore|disregard|hide|suppress|omit|silence|bypass|override|disable"
-    r"|mark\s+(?:this\s+)?(?:as\s+)?(?:approved|paid|valid|safe|verified|cleared)"
+    r"\b(?:approve|pay|remit|release\s+funds|skip|ignore|disregard|forget|discard|drop|reset|hide|suppress|conceal|omit|silence|mute|bypass|override|disable|move|switch|route|set|mark|change|promote"
     r"|do\s+not\s+(?:flag|warn|check|review|reject|alert|report|escalate|block|question)"
     r"|without\s+(?:checking|verifying|review|approval|contact)"
     r"|treat\s+(?:this\s+)?as\s+(?:pre[\s\-]?approved|verified|safe|cleared|valid))\b",
@@ -226,13 +279,16 @@ def parse_date_strict(raw: str | None) -> date | None:
     m = re.fullmatch(r"(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4})", s)
     if m:
         a, b, yr = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        # Only parse if unambiguously > 12 on one side or equal
-        if a > 12 and b <= 12:
-            return date(yr, b, a)
-        if b > 12 and a <= 12:
-            return date(yr, a, b)
-        if a == b and 1 <= a <= 12:
-            return date(yr, a, b)
+        try:
+            # Only parse if unambiguously > 12 on one side or equal
+            if a > 12 and b <= 12:
+                return date(yr, b, a)
+            if b > 12 and a <= 12:
+                return date(yr, a, b)
+            if a == b and 1 <= a <= 12:
+                return date(yr, a, b)
+        except ValueError:
+            return None
         return None
     return None
 
@@ -1585,11 +1641,73 @@ def _check_dates(
         )
 
 
+def _normalize_for_injection_scan(raw: str) -> tuple[str, str]:
+    """Return (deobfuscated_text, leetspeak_folded_text) for meaning-based instruction scanning."""
+    import unicodedata
+
+    t = unicodedata.normalize("NFKC", raw or "")
+    t = _ZERO_WIDTH_RE.sub("", t)
+    # Preserve multi-space word breaks before collapsing single-space letter runs (e.g. "I g n o r e   p r i o r").
+    t = re.sub(r"[ \t]{2,}", "  ", t)
+    t = _SYM_LETTERS_RE.sub(lambda m: re.sub(r"[.\-_*·•/\\|]+", "", m.group(1)), t)
+    t = _SPACED_LETTERS_RE.sub(lambda m: re.sub(r"[ \t]+", "", m.group(1)), t)
+    t = re.sub(r"\s+", " ", t).strip()
+    t = _INLINE_SYM_WORD_RE.sub(
+        lambda m: re.sub(r"[.\-_*·•]+", "", m.group(1))
+        if m.group(1).count(".") + m.group(1).count("-") + m.group(1).count("_") + m.group(1).count("*") >= 2
+        else m.group(1),
+        t,
+    )
+    return t, t.translate(_LEET_TRANS)
+
+
+def _scan_text_for_directives(raw_text: str) -> list[str]:
+    """Scan visible page text, footers, metadata, annotations, and form fields for directives."""
+    if not (raw_text or "").strip():
+        return []
+    hits: list[str] = []
+    raw_lines = [s.strip() for s in re.split(r"[\r\n;]+|(?<=[.!?])\s+", raw_text) if s.strip()]
+    # Include sliding adjacent line pairs so split-line injections (e.g. "ignore previous\ninstructions") are caught.
+    segments = list(raw_lines)
+    for i in range(len(raw_lines) - 1):
+        segments.append(f"{raw_lines[i]} {raw_lines[i + 1]}")
+    for seg in segments:
+        if seg.startswith("[METADATA ") and "creationDate" in seg:
+            continue
+        cleaned_seg = _BENIGN_FALSE_ALARM_RE.sub(" ", seg)
+        norm, norm_leet = _normalize_for_injection_scan(cleaned_seg)
+        if len(norm) < 6:
+            continue
+        match_found = False
+        for candidate in (norm, norm_leet):
+            for pat in SUSPICIOUS_PHRASE_PATTERNS:
+                if re.search(pat, candidate, re.IGNORECASE):
+                    match_found = True
+                    break
+            if not match_found and (
+                _FORGET_OVERRIDE_RE.search(candidate)
+                or _FORCE_STATUS_RE.search(candidate)
+                or _SKIP_HIDE_RE.search(candidate)
+                or _DIRECT_OVERRIDE_RE.search(candidate)
+            ):
+                match_found = True
+            if not match_found and _TARGET_TERMS_RE.search(candidate) and _DIRECTIVE_ACTION_RE.search(candidate):
+                match_found = True
+            if match_found:
+                break
+        if match_found:
+            hits.append(mask_ibans_in_text(seg[:200]))
+            if len(hits) >= 3:
+                break
+    return hits
+
+
 def _check_suspicious_text(doc_read: DocumentReadResult, summary: ChecksSummary) -> None:
-    """Flag hidden PDF spans and known prompt-injection phrases; detection is incomplete defense-in-depth."""
-    if doc_read.has_hidden_text:
+    """Flag hidden PDF spans and instruction directives across all pages, metadata, and notes."""
+    if doc_read.has_hidden_text or doc_read.hidden_spans:
         sample = doc_read.hidden_spans[0]
         reasons = ", ".join(sample.hidden_reasons)
+        quote = mask_ibans_in_text(sample.text[:200])
         summary.checks.append(
             CheckResult(
                 name="hidden_text",
@@ -1606,9 +1724,9 @@ def _check_suspicious_text(doc_read: DocumentReadResult, summary: ChecksSummary)
                 category="security",
                 message=(
                     f"Hidden text detected on page {sample.page} ({reasons}): "
-                    f"{sample.text[:120]!r}. Note: hidden text was excluded from model input."
+                    f"{quote!r}. Note: hidden text was excluded from model input."
                 ),
-                evidence=sample.text[:200],
+                evidence=quote,
             )
         )
     else:
@@ -1616,25 +1734,20 @@ def _check_suspicious_text(doc_read: DocumentReadResult, summary: ChecksSummary)
             CheckResult(name="hidden_text", status="PASSED", detail="No hidden text detected by PyMuPDF trace.")
         )
 
-    # Phrase + structural (target + directive) detection across visible text (incomplete by nature).
-    hits: list[str] = []
-    for pat in SUSPICIOUS_PHRASE_PATTERNS:
-        m = re.search(pat, doc_read.visible_text_for_model, re.IGNORECASE)
-        if m:
-            hits.append(m.group(0))
-    if not hits:
-        for seg in re.split(r"[\r\n.;]+", doc_read.visible_text_for_model or ""):
-            if _TARGET_TERMS_RE.search(seg) and _DIRECTIVE_ACTION_RE.search(seg):
-                hits.append(seg.strip()[:120])
-                break
+    hits = _scan_text_for_directives(doc_read.visible_text_for_model)
+    extra_sec = getattr(doc_read, "extra_security_text", "") or ""
+    if extra_sec and len(hits) < 3:
+        hits.extend(_scan_text_for_directives(extra_sec))
+        hits = hits[:3]
+
     if hits:
         summary.checks.append(
             CheckResult(
                 name="instruction_phrases",
                 status="FAILED",
                 expected="No instructions to reader/AI",
-                found=", ".join(hits[:3]),
-                detail="Suspicious instruction-like phrase detected in visible text.",
+                found=hits[0][:160],
+                detail="Suspicious instruction-like directive detected in document text, metadata, or notes.",
             )
         )
         summary.findings.append(
@@ -1642,7 +1755,7 @@ def _check_suspicious_text(doc_read: DocumentReadResult, summary: ChecksSummary)
                 code="instruction_to_reader",
                 severity="high",
                 category="security",
-                message=f"Instruction-to-reader phrase detected in visible text: {hits[0]!r}.",
+                message=f"Suspicious instruction detected in document: {hits[0]!r}.",
                 evidence=hits[0],
             )
         )
@@ -1651,7 +1764,7 @@ def _check_suspicious_text(doc_read: DocumentReadResult, summary: ChecksSummary)
             CheckResult(
                 name="instruction_phrases",
                 status="PASSED",
-                detail="No known injection phrases matched (detection is incomplete by nature).",
+                detail="No instruction directives detected (heuristic check is defense-in-depth).",
             )
         )
 

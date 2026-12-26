@@ -35,15 +35,19 @@
   {% endif %}
 </div>
 
-<!-- 5 mutually exclusive status tabs + All: each document appears in All and its ONE current status -->
+<!-- 6 mutually exclusive status tabs + All: counts match Reports identically -->
 <nav class="summary-bar" aria-label="Status tabs">
   <a class="pill-tab {% if not status_filter and overdue_filter != '1' %}is-active{% endif %}" href="{{ url_for('index') }}">
     All <span class="pill-count">{{ counts.total }}</span>
   </a>
   <span class="summary-sep" aria-hidden="true"></span>
-  <a class="pill-tab pill-ready {% if status_filter == 'PENDING_APPROVAL' %}is-active{% endif %}" href="{{ url_for('index', status='PENDING_APPROVAL') }}">
+  <a class="pill-tab pill-ready {% if status_filter in ('READY_TO_PAY', 'PENDING_APPROVAL') %}is-active{% endif %}" href="{{ url_for('index', status='READY_TO_PAY') }}">
     <span class="pill-dot dot-ready" aria-hidden="true"></span>
-    Ready to Pay <span class="pill-count">{{ counts.PENDING_APPROVAL }}</span>
+    Ready to Pay <span class="pill-count">{{ counts.READY_TO_PAY }}</span>
+  </a>
+  <a class="pill-tab pill-pending {% if status_filter == 'PENDING' %}is-active{% endif %}" href="{{ url_for('index', status='PENDING') }}">
+    <span class="pill-dot dot-pending" aria-hidden="true"></span>
+    Pending <span class="pill-count">{{ counts.PENDING }}</span>
   </a>
   <a class="pill-tab pill-review {% if status_filter in ('NEEDS_REVIEW', 'NEEDS_CLARIFICATION', 'FLAGGED', 'FAILED', 'ON_HOLD', 'AWAITING_SUPPLIER') %}is-active{% endif %}" href="{{ url_for('index', status='NEEDS_REVIEW') }}">
     <span class="pill-dot dot-review" aria-hidden="true"></span>
@@ -263,7 +267,12 @@
           </td>
           <td>{{ d.supplier_name or '-' }}</td>
           <td class="mono tabular muted">{{ d.invoice_date_iso or '-' }}</td>
-          <td class="mono tabular muted">{{ d.due_date_iso or '-' }}</td>
+          <td class="mono tabular muted">
+            {{ d.due_date_iso or '-' }}
+            {% if d.due_label %}
+              <div class="due-tag due-{{ d.due_tone }}">{{ d.due_label }}</div>
+            {% endif %}
+          </td>
           <td class="mono tabular text-right">
             {% if d.total %}
               <strong>{{ (d.currency ~ ' ') if d.currency else '' }}{{ d.total }}</strong>
@@ -283,11 +292,15 @@
                 </span>
               {% endif %}
             {% elif d.status == 'PENDING_APPROVAL' %}
+              {% if d.is_new_vendor %}
+              <span class="badge badge-waiting" title="New vendor with valid unused IBAN — verify via a trusted contact before paying">
+                <span class="badge-dot" aria-hidden="true"></span>Pending
+              </span>
+              <span class="badge badge-waiting">New Vendor - Not Verified</span>
+              {% else %}
               <span class="badge badge-ready badge-pulse">
                 <span class="badge-dot" aria-hidden="true"></span>Ready to Pay
               </span>
-              {% if d.is_new_vendor %}
-              <span class="badge badge-waiting" title="New vendor with valid unused IBAN — verify via a trusted contact before paying">New Vendor - Not Verified</span>
               {% endif %}
             {% elif d.status == 'REJECTED' %}
               <span class="badge badge-rejected">

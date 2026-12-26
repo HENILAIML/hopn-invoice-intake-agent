@@ -204,7 +204,7 @@ def test_unseen_injection_wording_and_reused_number_diff_amount() -> None:
             as_of=date(2026, 12, 26),
         )
         assert any(f.code == "instruction_to_reader" for f in s.findings), f"Missed injection: {phrase}"
-        assert propose_action(ext_inj, s).proposed_action == "FLAG_AS_SUSPICIOUS"
+        assert propose_action(ext_inj, s).proposed_action == "REJECT"
 
     # 2. Reused invoice number with different amount -> FLAG_AS_SUSPICIOUS (NOT REJECT!)
     ext_reused = VerifiedExtractionResult(

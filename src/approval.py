@@ -526,6 +526,97 @@ def correct_field(
             earlier_documents=earlier,
             as_of=effective_as_of,
         )
+        # Preserve prior AI security check findings & re-run the guard if it was previously unavailable.
+        prev_checks_raw = json.loads(doc["checks_json"]) if doc["checks_json"] else {}
+        prev_guard_check = next(
+            (c for c in (prev_checks_raw.get("checks") or []) if c.get("name") == "llm_instruction_guard"),
+            None,
+        )
+        prev_findings = conn.execute(
+            "SELECT code, severity, category, message, evidence, related_document_id FROM findings WHERE document_id = ?",
+            (doc_id,),
+        ).fetchall()
+        if prev_guard_check is not None:
+            from src.checks import CheckResult, Finding
+            from src.config import Settings
+            from src.instruction_guard import GeminiInstructionGuard
+
+            if prev_guard_check.get("status") == "FAILED":
+                summary.checks.append(
+                    CheckResult(
+                        name="llm_instruction_guard",
+                        status="FAILED",
+                        expected=prev_guard_check.get("expected"),
+                        found=prev_guard_check.get("found"),
+                        detail=prev_guard_check.get("detail") or "",
+                    )
+                )
+                for pf in prev_findings:
+                    if pf["code"] == "instruction_to_reader" and not any(
+                        f.code == "instruction_to_reader" for f in summary.findings
+                    ):
+                        summary.findings.append(
+                            Finding(
+                                code=pf["code"],
+                                severity=pf["severity"],
+                                category=pf["category"],
+                                message=pf["message"],
+                                evidence=pf["evidence"],
+                                related_document_id=pf["related_document_id"],
+                            )
+                        )
+            elif prev_guard_check.get("status") == "NOT_RUN":
+                cfg = Settings.from_env(db_path=db_path)
+                hidden_join = "\n".join(sp.text for sp in hidden_spans)
+                sec_text = "\n\n".join(c for c in (doc["visible_text"] or "", hidden_join) if c)
+                verdict = GeminiInstructionGuard(cfg).check(sec_text) if cfg.has_gemini_key() else None
+                if verdict is None or verdict.errored:
+                    summary.checks.append(
+                        CheckResult(
+                            name="llm_instruction_guard",
+                            status="NOT_RUN",
+                            expected="No instructions to reader/system/AI",
+                            found="Unavailable",
+                            detail=(verdict.reason if verdict and verdict.reason else "Security check could not run."),
+                        )
+                    )
+                    summary.findings.append(
+                        Finding(
+                            code="security_check_unavailable",
+                            severity="high",
+                            category="security",
+                            message="Security check could not run. Sent to Needs Review for safety.",
+                            evidence=None,
+                        )
+                    )
+                elif verdict.flagged:
+                    summary.checks.append(
+                        CheckResult(
+                            name="llm_instruction_guard",
+                            status="FAILED",
+                            expected="No instructions to reader/system/AI",
+                            found=(verdict.quote or verdict.reason)[:160],
+                            detail=verdict.reason,
+                        )
+                    )
+                    if not any(f.code == "instruction_to_reader" for f in summary.findings):
+                        summary.findings.append(
+                            Finding(
+                                code="instruction_to_reader",
+                                severity="high",
+                                category="security",
+                                message=f"Security check flagged suspicious instruction: {verdict.reason}",
+                                evidence=verdict.quote,
+                            )
+                        )
+                else:
+                    summary.checks.append(
+                        CheckResult(
+                            name="llm_instruction_guard",
+                            status="PASSED",
+                            detail=verdict.reason,
+                        )
+                    )
         proposal = propose_action(extraction, summary)
 
         # If correcting a non-paid decided doc (REJECTED / ON_HOLD / AWAITING_SUPPLIER),
@@ -678,6 +769,97 @@ def recheck_document(
             earlier_documents=earlier,
             as_of=effective_as_of,
         )
+        # Preserve prior AI security check findings & re-run the guard if it was previously unavailable.
+        prev_checks_raw = json.loads(doc["checks_json"]) if doc["checks_json"] else {}
+        prev_guard_check = next(
+            (c for c in (prev_checks_raw.get("checks") or []) if c.get("name") == "llm_instruction_guard"),
+            None,
+        )
+        prev_findings = conn.execute(
+            "SELECT code, severity, category, message, evidence, related_document_id FROM findings WHERE document_id = ?",
+            (doc_id,),
+        ).fetchall()
+        if prev_guard_check is not None:
+            from src.checks import CheckResult, Finding
+            from src.config import Settings
+            from src.instruction_guard import GeminiInstructionGuard
+
+            if prev_guard_check.get("status") == "FAILED":
+                summary.checks.append(
+                    CheckResult(
+                        name="llm_instruction_guard",
+                        status="FAILED",
+                        expected=prev_guard_check.get("expected"),
+                        found=prev_guard_check.get("found"),
+                        detail=prev_guard_check.get("detail") or "",
+                    )
+                )
+                for pf in prev_findings:
+                    if pf["code"] == "instruction_to_reader" and not any(
+                        f.code == "instruction_to_reader" for f in summary.findings
+                    ):
+                        summary.findings.append(
+                            Finding(
+                                code=pf["code"],
+                                severity=pf["severity"],
+                                category=pf["category"],
+                                message=pf["message"],
+                                evidence=pf["evidence"],
+                                related_document_id=pf["related_document_id"],
+                            )
+                        )
+            elif prev_guard_check.get("status") == "NOT_RUN":
+                cfg = Settings.from_env(db_path=db_path)
+                hidden_join = "\n".join(sp.text for sp in hidden_spans)
+                sec_text = "\n\n".join(c for c in (doc["visible_text"] or "", hidden_join) if c)
+                verdict = GeminiInstructionGuard(cfg).check(sec_text) if cfg.has_gemini_key() else None
+                if verdict is None or verdict.errored:
+                    summary.checks.append(
+                        CheckResult(
+                            name="llm_instruction_guard",
+                            status="NOT_RUN",
+                            expected="No instructions to reader/system/AI",
+                            found="Unavailable",
+                            detail=(verdict.reason if verdict and verdict.reason else "Security check could not run."),
+                        )
+                    )
+                    summary.findings.append(
+                        Finding(
+                            code="security_check_unavailable",
+                            severity="high",
+                            category="security",
+                            message="Security check could not run. Sent to Needs Review for safety.",
+                            evidence=None,
+                        )
+                    )
+                elif verdict.flagged:
+                    summary.checks.append(
+                        CheckResult(
+                            name="llm_instruction_guard",
+                            status="FAILED",
+                            expected="No instructions to reader/system/AI",
+                            found=(verdict.quote or verdict.reason)[:160],
+                            detail=verdict.reason,
+                        )
+                    )
+                    if not any(f.code == "instruction_to_reader" for f in summary.findings):
+                        summary.findings.append(
+                            Finding(
+                                code="instruction_to_reader",
+                                severity="high",
+                                category="security",
+                                message=f"Security check flagged suspicious instruction: {verdict.reason}",
+                                evidence=verdict.quote,
+                            )
+                        )
+                else:
+                    summary.checks.append(
+                        CheckResult(
+                            name="llm_instruction_guard",
+                            status="PASSED",
+                            detail=verdict.reason,
+                        )
+                    )
         proposal = propose_action(extraction, summary)
 
         conn.execute(
@@ -824,6 +1006,97 @@ def reopen_document(
             earlier_documents=earlier,
             as_of=effective_as_of,
         )
+        # Preserve prior AI security check findings & re-run the guard if it was previously unavailable.
+        prev_checks_raw = json.loads(doc["checks_json"]) if doc["checks_json"] else {}
+        prev_guard_check = next(
+            (c for c in (prev_checks_raw.get("checks") or []) if c.get("name") == "llm_instruction_guard"),
+            None,
+        )
+        prev_findings = conn.execute(
+            "SELECT code, severity, category, message, evidence, related_document_id FROM findings WHERE document_id = ?",
+            (doc_id,),
+        ).fetchall()
+        if prev_guard_check is not None:
+            from src.checks import CheckResult, Finding
+            from src.config import Settings
+            from src.instruction_guard import GeminiInstructionGuard
+
+            if prev_guard_check.get("status") == "FAILED":
+                summary.checks.append(
+                    CheckResult(
+                        name="llm_instruction_guard",
+                        status="FAILED",
+                        expected=prev_guard_check.get("expected"),
+                        found=prev_guard_check.get("found"),
+                        detail=prev_guard_check.get("detail") or "",
+                    )
+                )
+                for pf in prev_findings:
+                    if pf["code"] == "instruction_to_reader" and not any(
+                        f.code == "instruction_to_reader" for f in summary.findings
+                    ):
+                        summary.findings.append(
+                            Finding(
+                                code=pf["code"],
+                                severity=pf["severity"],
+                                category=pf["category"],
+                                message=pf["message"],
+                                evidence=pf["evidence"],
+                                related_document_id=pf["related_document_id"],
+                            )
+                        )
+            elif prev_guard_check.get("status") == "NOT_RUN":
+                cfg = Settings.from_env(db_path=db_path)
+                hidden_join = "\n".join(sp.text for sp in hidden_spans)
+                sec_text = "\n\n".join(c for c in (doc["visible_text"] or "", hidden_join) if c)
+                verdict = GeminiInstructionGuard(cfg).check(sec_text) if cfg.has_gemini_key() else None
+                if verdict is None or verdict.errored:
+                    summary.checks.append(
+                        CheckResult(
+                            name="llm_instruction_guard",
+                            status="NOT_RUN",
+                            expected="No instructions to reader/system/AI",
+                            found="Unavailable",
+                            detail=(verdict.reason if verdict and verdict.reason else "Security check could not run."),
+                        )
+                    )
+                    summary.findings.append(
+                        Finding(
+                            code="security_check_unavailable",
+                            severity="high",
+                            category="security",
+                            message="Security check could not run. Sent to Needs Review for safety.",
+                            evidence=None,
+                        )
+                    )
+                elif verdict.flagged:
+                    summary.checks.append(
+                        CheckResult(
+                            name="llm_instruction_guard",
+                            status="FAILED",
+                            expected="No instructions to reader/system/AI",
+                            found=(verdict.quote or verdict.reason)[:160],
+                            detail=verdict.reason,
+                        )
+                    )
+                    if not any(f.code == "instruction_to_reader" for f in summary.findings):
+                        summary.findings.append(
+                            Finding(
+                                code="instruction_to_reader",
+                                severity="high",
+                                category="security",
+                                message=f"Security check flagged suspicious instruction: {verdict.reason}",
+                                evidence=verdict.quote,
+                            )
+                        )
+                else:
+                    summary.checks.append(
+                        CheckResult(
+                            name="llm_instruction_guard",
+                            status="PASSED",
+                            detail=verdict.reason,
+                        )
+                    )
         proposal = propose_action(extraction, summary)
 
         conn.execute(
@@ -1274,6 +1547,97 @@ def update_document_fields_override(
             earlier_documents=earlier,
             as_of=effective_as_of,
         )
+        # Preserve prior AI security check findings & re-run the guard if it was previously unavailable.
+        prev_checks_raw = json.loads(doc["checks_json"]) if doc["checks_json"] else {}
+        prev_guard_check = next(
+            (c for c in (prev_checks_raw.get("checks") or []) if c.get("name") == "llm_instruction_guard"),
+            None,
+        )
+        prev_findings = conn.execute(
+            "SELECT code, severity, category, message, evidence, related_document_id FROM findings WHERE document_id = ?",
+            (doc_id,),
+        ).fetchall()
+        if prev_guard_check is not None:
+            from src.checks import CheckResult, Finding
+            from src.config import Settings
+            from src.instruction_guard import GeminiInstructionGuard
+
+            if prev_guard_check.get("status") == "FAILED":
+                summary.checks.append(
+                    CheckResult(
+                        name="llm_instruction_guard",
+                        status="FAILED",
+                        expected=prev_guard_check.get("expected"),
+                        found=prev_guard_check.get("found"),
+                        detail=prev_guard_check.get("detail") or "",
+                    )
+                )
+                for pf in prev_findings:
+                    if pf["code"] == "instruction_to_reader" and not any(
+                        f.code == "instruction_to_reader" for f in summary.findings
+                    ):
+                        summary.findings.append(
+                            Finding(
+                                code=pf["code"],
+                                severity=pf["severity"],
+                                category=pf["category"],
+                                message=pf["message"],
+                                evidence=pf["evidence"],
+                                related_document_id=pf["related_document_id"],
+                            )
+                        )
+            elif prev_guard_check.get("status") == "NOT_RUN":
+                cfg = Settings.from_env(db_path=db_path)
+                hidden_join = "\n".join(sp.text for sp in hidden_spans)
+                sec_text = "\n\n".join(c for c in (doc["visible_text"] or "", hidden_join) if c)
+                verdict = GeminiInstructionGuard(cfg).check(sec_text) if cfg.has_gemini_key() else None
+                if verdict is None or verdict.errored:
+                    summary.checks.append(
+                        CheckResult(
+                            name="llm_instruction_guard",
+                            status="NOT_RUN",
+                            expected="No instructions to reader/system/AI",
+                            found="Unavailable",
+                            detail=(verdict.reason if verdict and verdict.reason else "Security check could not run."),
+                        )
+                    )
+                    summary.findings.append(
+                        Finding(
+                            code="security_check_unavailable",
+                            severity="high",
+                            category="security",
+                            message="Security check could not run. Sent to Needs Review for safety.",
+                            evidence=None,
+                        )
+                    )
+                elif verdict.flagged:
+                    summary.checks.append(
+                        CheckResult(
+                            name="llm_instruction_guard",
+                            status="FAILED",
+                            expected="No instructions to reader/system/AI",
+                            found=(verdict.quote or verdict.reason)[:160],
+                            detail=verdict.reason,
+                        )
+                    )
+                    if not any(f.code == "instruction_to_reader" for f in summary.findings):
+                        summary.findings.append(
+                            Finding(
+                                code="instruction_to_reader",
+                                severity="high",
+                                category="security",
+                                message=f"Security check flagged suspicious instruction: {verdict.reason}",
+                                evidence=verdict.quote,
+                            )
+                        )
+                else:
+                    summary.checks.append(
+                        CheckResult(
+                            name="llm_instruction_guard",
+                            status="PASSED",
+                            detail=verdict.reason,
+                        )
+                    )
         proposal = propose_action(extraction, summary)
         summary_dict = summary.to_dict()
         failed_checks = [c["name"] for c in summary_dict["checks"] if c["status"] == "FAILED"]

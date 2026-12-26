@@ -658,8 +658,9 @@ tbody tr:last-child td { border-bottom: none; }
 .hbar-fill.tone-blue { background: linear-gradient(90deg, #3b82f6, #1d4ed8); }
 .hbar-fill.tone-orange { background: linear-gradient(90deg, #fb923c, #ea580c); }
 .hbar-fill.tone-amber { background: linear-gradient(90deg, #fbbf24, #d97706); }
+.hbar-fill.tone-indigo { background: linear-gradient(90deg, #818cf8, #4f46e5); }
 .hbar-fill.tone-red { background: linear-gradient(90deg, #f87171, #dc2626); }
-.hbar-fill.tone-slate { background: #64748b; }
+.hbar-fill.tone-slate { background: #1e3a8a; }
 
 .donut-wrap { display: grid; grid-template-columns: 170px 1fr; gap: 1.4rem; align-items: center; }
 @media (max-width: 560px) { .donut-wrap { grid-template-columns: 1fr; justify-items: center; } }
@@ -1528,8 +1529,14 @@ tbody tr:has(.row-menu.is-open) {
 .dot-hold { background: #7c3aed; }
 .dot-waiting { background: #d97706; }
 .dot-approved { background: #4f46e5; }
+.dot-pending { background: #d97706; }
 .dot-paid { background: #1e3a8a; }
 .dot-rejected { background: #dc2626; }
+
+.due-tag { display: inline-block; margin-top: 2px; font-size: 12px; font-weight: 600; padding: 1px 7px; border-radius: 999px; }
+.due-overdue { color: #b91c1c; background: #fef2f2; border: 1px solid #fecaca; }
+.due-soon { color: #b45309; background: #fffbeb; border: 1px solid #fde68a; }
+.due-normal { color: #475569; }
 
 .badge-ready { background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; }
 .badge-review { background: #fff7ed; color: #c2410c; border-color: #fed7aa; }
