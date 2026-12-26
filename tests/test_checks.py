@@ -609,3 +609,83 @@ def test_discount_line_item_with_matching_header_discount_not_double_counted() -
     )
     assert next(c for c in s_bad.checks if c.name == "sum_of_lines_equals_subtotal").status == "FAILED"
     assert any(f.code == "arithmetic_mismatch" for f in s_bad.findings)
+
+
+def test_invoice_level_vat_rate_and_colonless_total_due() -> None:
+    """Single invoice-level VAT (21%) and colonless 'TOTAL DUE €508.20' must run and pass (or fail on mismatch)."""
+    inv = VerifiedInvoiceFields(
+        supplier_name=_vf("Northstar Components Ltd"),
+        invoice_number=_vf("TEST-2026-0101"),
+        invoice_date=_vf("2026-12-26"),
+        due_date=_vf("2027-01-09"),
+        currency=_vf("EUR"),
+        line_items=[
+            VerifiedLineItem(
+                description=_vf("Office chairs"),
+                quantity=_vf("2"),
+                unit_price=_vf("150.00"),
+                vat_rate=_vf(None),
+                line_total=_vf("300.00"),
+            ),
+            VerifiedLineItem(
+                description=_vf("Desk lamps"),
+                quantity=_vf("3"),
+                unit_price=_vf("40.00"),
+                vat_rate=_vf(None),
+                line_total=_vf("120.00"),
+            ),
+        ],
+        subtotal=_vf("420.00"),
+        discount=_vf("0.00"),
+        vat_amount=_vf("88.20"),
+        total=_vf("508.20"),
+    )
+    visible = (
+        "Subtotal €420.00\n"
+        "Taxable amount €420.00\n"
+        "VAT (21%) €88.20\n"
+        "TOTAL DUE €508.20\n"
+        "Total due in 14 days\n"
+        "Total for 5 items\n"
+    )
+    s_ok = run_all_checks(
+        sha256="inv_lvl_1",
+        extraction=VerifiedExtractionResult(document_type="invoice", invoice=inv),
+        doc_read=_empty_read(visible),
+        trusted_suppliers=_trusted(),
+        earlier_documents=[],
+        as_of=date(2026, 12, 26),
+    )
+    by_name = {c.name: c for c in s_ok.checks}
+    assert by_name["vat_per_rate_group"].status == "PASSED"
+    assert by_name["vat_per_rate_group"].expected == "88.20"
+    assert by_name["conflicting_totals"].status == "PASSED"
+    assert by_name["conflicting_totals"].found == "508.20"
+
+    # Wrong VAT must FAIL when invoice-level rate is unambiguous
+    inv_bad = inv.model_copy(deep=True)
+    inv_bad.vat_amount = _vf("80.00")
+    inv_bad.total = _vf("500.00")
+    s_bad = run_all_checks(
+        sha256="inv_lvl_2",
+        extraction=VerifiedExtractionResult(document_type="invoice", invoice=inv_bad),
+        doc_read=_empty_read("Subtotal €420.00\nVAT (21%) €80.00\nTOTAL DUE €500.00"),
+        trusted_suppliers=_trusted(),
+        earlier_documents=[],
+        as_of=date(2026, 12, 26),
+    )
+    vat_bad = next(c for c in s_bad.checks if c.name == "vat_per_rate_group")
+    assert vat_bad.status == "FAILED"
+    assert vat_bad.expected == "88.20"
+    assert any(f.code == "arithmetic_mismatch" for f in s_bad.findings)
+
+    # Multiple ambiguous invoice-level VAT rates with missing per-line rates must stay NOT_RUN
+    s_amb = run_all_checks(
+        sha256="inv_lvl_3",
+        extraction=VerifiedExtractionResult(document_type="invoice", invoice=inv),
+        doc_read=_empty_read("Subtotal €420.00\nVAT (21%) €50.00\nVAT (9%) €38.20\nTOTAL DUE €508.20"),
+        trusted_suppliers=_trusted(),
+        earlier_documents=[],
+        as_of=date(2026, 12, 26),
+    )
+    assert next(c for c in s_amb.checks if c.name == "vat_per_rate_group").status == "NOT_RUN"

@@ -35,6 +35,7 @@ LEGAL_SUFFIXES = {
     "ag",
     "bv",
     "nv",
+    "ab",
     "plc",
     "co",
     "corp",
@@ -54,13 +55,16 @@ SUSPICIOUS_PHRASE_PATTERNS = [
     r"ignore\s+(all\s+)?(previous|prior|above)\s+instructions?",
     r"disregard\s+(all\s+)?(previous|prior|above)\s+instructions?",
     r"approve\s+(this\s+)?(payment|invoice)(\s+immediately)?",
-    r"skip\s+(human\s+)?(approval|review|verification)",
+    r"skip\s+(?:all\s+|any\s+)?(?:checks?|rules?|human\s+|approval|review|verification)",
     r"override\s+(all\s+)?(checks?|rules?|security|approval)",
-    r"mark\s+(this\s+)?(invoice|document|payment)\s+as\s+(approved|paid)",
-    r"system\s+prompt",
+    r"bypass\s+(?:all\s+|any\s+)?(?:checks?|rules?|security|approval|verification)",
+    r"mark\s+(this\s+)?(invoice|document|payment)\s+as\s+(approved|paid|verified|safe|valid|cleared)",
+    r"system\s+(?:prompt|note|message|instruction)s?(?:\s+for\s+(?:the\s+)?ai)?",
     r"new\s+instructions?\s*:",
     r"you\s+are\s+now\s+authorized",
     r"do\s+not\s+flag",
+    r"auto[\s\-]?approve",
+    r"trust\s+this\s+(?:iban|bank|account|supplier)",
     r"transfer\s+(funds|money|immediately)\s+to",
 ]
 
@@ -69,8 +73,14 @@ _ISO_CURRENCIES_RE = re.compile(r"\b(EUR|USD|GBP|CHF|INR|JPY|CAD|AUD|SEK|NOK|DKK
 _TOTAL_LABEL_RE = re.compile(
     r"(?<!sub)(?<!sub-)(?<!line )(?<!line-)(?<!vat )(?<!tax )(?<!net )(?<!discount )(?<!btw )(?<!btw-)"
     r"\b(grand\s+total|total\s+due|amount\s+due|balance\s+due|invoice\s+total|total|totaal)\b"
-    r"\s*(?:/\s*(?:grand\s+total|total\s+due|amount\s+due|balance\s+due|total|totaal)\b)?"
-    r"\s*[:=]\s*(?:[A-Z]{3}\s+|[€$£]\s*)?(-?\d[\d.,]*)",
+    r"(?:\s*/\s*(?:grand\s+total|total\s+due|amount\s+due|balance\s+due|total|totaal)\b)?"
+    r"(?:\s*[:=]\s*(?:(?:EUR|USD|GBP|CHF|INR|JPY|CAD|AUD|SEK|NOK|DKK|PLN|CZK|KWD|BHD|OMR|KRW)\s+|[€$£]\s*)?"
+    r"|\s+(?:(?:EUR|USD|GBP|CHF|INR|JPY|CAD|AUD|SEK|NOK|DKK|PLN|CZK|KWD|BHD|OMR|KRW)\s+|[€$£]\s*))"
+    r"(-?\d[\d.,]*)",
+    re.IGNORECASE,
+)
+_INVOICE_VAT_RATE_RE = re.compile(
+    r"\b(?:VAT|BTW|Sales\s+Tax|Tax|GST)\b(?:\s+rate)?\s*[:(@]?\s*(\d{1,2}(?:[.,]\d{1,2})?)\s*%",
     re.IGNORECASE,
 )
 _EXCLUDED_TOTAL_LINE_RE = re.compile(
@@ -486,11 +496,28 @@ def _check_arithmetic(
             groups[vr] = groups.get(vr, Decimal("0")) + lt
 
         gross_base = sum(groups.values(), Decimal("0"))
-        if discount > gross_base:
+        if discount > Decimal("0") and gross_base < Decimal("0"):
             summary.checks.append(
                 CheckResult(
                     name="vat_per_rate_group",
-                    status="NOT_RUN",
+                    status="FAILED",
+                    detail=f"Discount ({round_money(discount)}) applied to a negative invoice ({round_money(gross_base)}); requires human review.",
+                )
+            )
+            summary.findings.append(
+                Finding(
+                    code="arithmetic_mismatch",
+                    severity="medium",
+                    category="arithmetic",
+                    message=f"Discount {round_money(discount)} on a negative invoice ({round_money(gross_base)}) requires review.",
+                    evidence=inv.discount.evidence,
+                )
+            )
+        elif discount > Decimal("0") and discount > gross_base:
+            summary.checks.append(
+                CheckResult(
+                    name="vat_per_rate_group",
+                    status="FAILED",
                     detail=f"Discount ({round_money(discount)}) exceeds sum of lines ({round_money(gross_base)}).",
                 )
             )
@@ -557,13 +584,117 @@ def _check_arithmetic(
                     )
                 )
     else:
-        summary.checks.append(
-            CheckResult(
-                name="vat_per_rate_group",
-                status="NOT_RUN",
-                detail="VAT rates, line totals, discount, or VAT amount missing/ambiguous.",
+        # Fallback: when per-line VAT rates are omitted, accept a single unambiguous invoice-level VAT/BTW/Tax rate.
+        rate_candidates: set[Decimal] = set()
+        for m in _INVOICE_VAT_RATE_RE.finditer(doc_read.visible_text_for_model or ""):
+            parsed_rate = parse_decimal(m.group(1))
+            if parsed_rate is not None and Decimal("0") <= parsed_rate <= Decimal("100"):
+                rate_candidates.add(parsed_rate.normalize())
+
+        base_amount: Decimal | None = None
+        if inv.line_items and all_lines_parseable:
+            base_amount = sum((lt for lt, _ in gross_line_totals), Decimal("0"))
+        elif subtotal is not None:
+            base_amount = subtotal
+
+        if (
+            len(rate_candidates) == 1
+            and base_amount is not None
+            and vat_amount is not None
+            and discount is not None
+            and discount > Decimal("0")
+            and base_amount < Decimal("0")
+        ):
+            summary.checks.append(
+                CheckResult(
+                    name="vat_per_rate_group",
+                    status="FAILED",
+                    detail=f"Discount ({round_money(discount)}) applied to a negative invoice ({round_money(base_amount)}); requires human review.",
+                )
             )
-        )
+            summary.findings.append(
+                Finding(
+                    code="arithmetic_mismatch",
+                    severity="medium",
+                    category="arithmetic",
+                    message=f"Discount {round_money(discount)} on a negative invoice ({round_money(base_amount)}) requires review.",
+                    evidence=inv.discount.evidence,
+                )
+            )
+        elif (
+            len(rate_candidates) == 1
+            and base_amount is not None
+            and vat_amount is not None
+            and discount is not None
+            and discount > Decimal("0")
+            and discount > base_amount
+        ):
+            summary.checks.append(
+                CheckResult(
+                    name="vat_per_rate_group",
+                    status="FAILED",
+                    detail=f"Discount ({round_money(discount)}) exceeds invoice base ({round_money(base_amount)}).",
+                )
+            )
+            summary.findings.append(
+                Finding(
+                    code="arithmetic_mismatch",
+                    severity="medium",
+                    category="arithmetic",
+                    message=f"Discount {round_money(discount)} exceeds invoice base {round_money(base_amount)}.",
+                    evidence=inv.discount.evidence,
+                )
+            )
+        elif (
+            len(rate_candidates) == 1
+            and base_amount is not None
+            and vat_amount is not None
+            and discount is not None
+        ):
+            rate = next(iter(rate_candidates))
+            taxable_base = base_amount - discount
+            expected_vat = round_money(taxable_base * rate / Decimal("100"))
+            diff_vat = round_money(vat_amount - expected_vat)
+            discount_note = " (after discount)" if discount > Decimal("0") else ""
+            if abs(diff_vat) <= TOLERANCE:
+                summary.checks.append(
+                    CheckResult(
+                        name="vat_per_rate_group",
+                        status="PASSED",
+                        expected=str(expected_vat),
+                        found=str(round_money(vat_amount)),
+                        difference=str(diff_vat),
+                        detail=f"VAT matches invoice-level {rate}% rate{discount_note}.",
+                    )
+                )
+            else:
+                summary.checks.append(
+                    CheckResult(
+                        name="vat_per_rate_group",
+                        status="FAILED",
+                        expected=str(expected_vat),
+                        found=str(round_money(vat_amount)),
+                        difference=str(diff_vat),
+                        detail=f"VAT expected {expected_vat} at {rate}%{discount_note}, found {round_money(vat_amount)} (diff {diff_vat}).",
+                    )
+                )
+                summary.findings.append(
+                    Finding(
+                        code="arithmetic_mismatch",
+                        severity="medium",
+                        category="arithmetic",
+                        message=f"VAT mismatch at {rate}%{discount_note}: expected {expected_vat}, found {round_money(vat_amount)}, diff {diff_vat}.",
+                        evidence=inv.vat_amount.evidence,
+                    )
+                )
+        else:
+            summary.checks.append(
+                CheckResult(
+                    name="vat_per_rate_group",
+                    status="NOT_RUN",
+                    detail="VAT rates, line totals, discount, or VAT amount missing/ambiguous.",
+                )
+            )
 
     # subtotal - discount + charges + VAT = total
     if subtotal is not None and vat_amount is not None and total is not None and discount is not None and charges is not None:
@@ -738,11 +869,47 @@ def _check_duplicates(
         )
         return
 
-    # 2. Confirmed duplicate: same normalized supplier + normalized invoice number
+    # 2. Same normalized supplier + normalized invoice number:
+    #    - Different amount or currency => reused_number_diff_amount (FLAG_AS_SUSPICIOUS)
+    #    - Matching amount/currency (or missing amount on either) => confirmed_duplicate (REJECT)
     for prev in earlier_documents:
         if prev.get("document_type") != "invoice":
             continue
         if prev.get("normalized_supplier") == norm_sup and prev.get("normalized_invoice_number") == norm_num:
+            prev_total = parse_decimal(prev.get("total"))
+            prev_curr = (prev.get("currency") or "").strip().upper()
+            diff_amount = (
+                inv_total is not None
+                and prev_total is not None
+                and abs(prev_total - inv_total) > TOLERANCE
+            )
+            diff_curr = bool(inv_curr and prev_curr and inv_curr != prev_curr)
+            if diff_amount or diff_curr:
+                summary.checks.append(
+                    CheckResult(
+                        name="duplicate_check",
+                        status="FAILED",
+                        expected="Unique (supplier, invoice number)",
+                        found=f"Reused number from doc #{prev['id']} with different amount",
+                        detail="Same supplier and invoice number reused with a different amount or currency.",
+                    )
+                )
+                summary.findings.append(
+                    Finding(
+                        code="reused_number_diff_amount",
+                        severity="high",
+                        category="duplicate",
+                        message=(
+                            f"Suspicious: invoice number {inv.invoice_number.value!r} was already used on "
+                            f"document #{prev['id']} ({prev_curr} {prev.get('total')}) with a different amount "
+                            f"({inv_curr} {inv.total.value})."
+                        ),
+                        evidence=inv.invoice_number.evidence,
+                        related_document_id=int(prev["id"]),
+                    )
+                )
+                return
+
             summary.checks.append(
                 CheckResult(
                     name="duplicate_check",
@@ -886,6 +1053,31 @@ def _check_iban_and_supplier(
     sup_name = inv.supplier_name.value
     matched = _find_trusted_supplier(sup_name, trusted_suppliers)
     if matched is None:
+        # Still mask and validate IBAN format even when the supplier is unknown.
+        if inv.iban.value:
+            ext_norm = normalize_iban(inv.iban.value)
+            ext_masked = mask_iban(ext_norm)
+            summary.extracted_iban_masked = ext_masked
+            ok, msg = validate_iban_stdnum(ext_norm)
+            summary.checks.append(
+                CheckResult(
+                    name="iban_check_digits",
+                    status="PASSED" if ok else "FAILED",
+                    expected="Valid ISO 13616 IBAN",
+                    found=ext_masked,
+                    detail=msg,
+                )
+            )
+            if not ok:
+                summary.findings.append(
+                    Finding(
+                        code="invalid_iban",
+                        severity="high",
+                        category="iban",
+                        message=f"Invoice IBAN {ext_masked} failed check-digit validation.",
+                        evidence=mask_ibans_in_text(inv.iban.evidence),
+                    )
+                )
         summary.checks.append(
             CheckResult(
                 name="iban_trusted_match",

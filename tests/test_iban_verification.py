@@ -23,7 +23,7 @@ from src.iban_verification import (
     verify_iban_change_challenge,
 )
 from src.pipeline import process_document
-from src.schemas import ModelExtractedField, ModelExtractionResult, ModelInvoiceFields
+from src.schemas import ModelExtractedField, ModelExtractionResult, ModelInvoiceFields, ModelLineItem
 
 NEW_IBAN = "DE53999900004444555566"
 OLD_IBAN = "DE97999900001111222233"
@@ -159,6 +159,7 @@ def test_iban_mismatch_cannot_be_paid_by_note_alone_needs_otp_and_recheck(
         "Due Date: 2027-01-10",
         "Currency: EUR",
         f"IBAN: {NEW_IBAN}",
+        "Item x 1 @ 100.00 = 100.00 VAT 21%",
         "Subtotal: EUR 100.00",
         "VAT (21%): EUR 21.00",
         "Total: EUR 121.00",
@@ -187,6 +188,15 @@ def test_iban_mismatch_cannot_be_paid_by_note_alone_needs_otp_and_recheck(
             subtotal=_f("100.00", "Subtotal: EUR 100.00"),
             vat_amount=_f("21.00", "VAT (21%): EUR 21.00"),
             total=_f("121.00", "Total: EUR 121.00"),
+            line_items=[
+                ModelLineItem(
+                    description=_f("Item", "Item"),
+                    quantity=_f("1", "x 1"),
+                    unit_price=_f("100.00", "@ 100.00"),
+                    line_total=_f("100.00", "= 100.00"),
+                    vat_rate=_f("21%", "VAT 21%"),
+                )
+            ],
         ),
     )
 

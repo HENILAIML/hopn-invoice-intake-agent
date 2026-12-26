@@ -4,7 +4,18 @@
 <div class="page-title-row">
   <div>
     <h1 class="page-title">Documents</h1>
-    <p class="page-subtitle">Simple review list — nothing is paid until you approve it</p>
+    <p class="page-subtitle">
+      Live database: <strong>SQLite ({{ counts.total }} docs)</strong>
+      &middot;
+      MongoDB:
+      {% if mongo_status.connected %}
+        <span class="badge badge-ok">{{ mongo_status.message }}</span>
+      {% elif mongo_status.configured %}
+        <span class="badge badge-warn">{{ mongo_status.message }}</span>
+      {% else %}
+        <span class="badge badge-muted">{{ mongo_status.message }}</span>
+      {% endif %}
+    </p>
   </div>
   {% if session.get('role') == 'approver' %}
   <button
@@ -24,26 +35,39 @@
   {% endif %}
 </div>
 
-<!-- One clean status bar arranged in simple order: All, Pending, Overdue, Needs Info, Flagged, Approved (Paid), Rejected -->
-<nav class="summary-bar" aria-label="Quick filters">
+<!-- 8 mutually exclusive status tabs: each document appears in All and its ONE current status -->
+<nav class="summary-bar" aria-label="Status tabs">
   <a class="pill-tab {% if not status_filter and overdue_filter != '1' %}is-active{% endif %}" href="{{ url_for('index') }}">
     All <span class="pill-count">{{ counts.total }}</span>
   </a>
   <span class="summary-sep" aria-hidden="true"></span>
-  <a class="pill-tab {% if status_filter == 'PENDING_APPROVAL' %}is-active{% endif %}" href="{{ url_for('index', status='PENDING_APPROVAL') }}">
+  <a class="pill-tab pill-ready {% if status_filter == 'PENDING_APPROVAL' %}is-active{% endif %}" href="{{ url_for('index', status='PENDING_APPROVAL') }}">
+    <span class="pill-dot dot-ready" aria-hidden="true"></span>
     Ready to Pay <span class="pill-count">{{ counts.PENDING_APPROVAL }}</span>
   </a>
-  <a class="pill-tab {% if overdue_filter == '1' %}is-active{% endif %}" href="{{ url_for('index', overdue='1') }}">
-    Overdue <span class="pill-count">{{ counts.OVERDUE }}</span>
+  <a class="pill-tab pill-review {% if status_filter in ('NEEDS_REVIEW', 'NEEDS_CLARIFICATION', 'FLAGGED', 'FAILED') %}is-active{% endif %}" href="{{ url_for('index', status='NEEDS_REVIEW') }}">
+    <span class="pill-dot dot-review" aria-hidden="true"></span>
+    Needs Review <span class="pill-count">{{ counts.NEEDS_REVIEW }}</span>
   </a>
-  <a class="pill-tab {% if status_filter == 'NEEDS_CLARIFICATION' %}is-active{% endif %}" href="{{ url_for('index', status='NEEDS_CLARIFICATION') }}">
-    Needs Review <span class="pill-count">{{ counts.NEEDS_CLARIFICATION + counts.FLAGGED }}</span>
+  <a class="pill-tab pill-hold {% if status_filter == 'ON_HOLD' %}is-active{% endif %}" href="{{ url_for('index', status='ON_HOLD') }}">
+    <span class="pill-dot dot-hold" aria-hidden="true"></span>
+    On Hold <span class="pill-count">{{ counts.ON_HOLD }}</span>
+  </a>
+  <a class="pill-tab pill-waiting {% if status_filter == 'AWAITING_SUPPLIER' %}is-active{% endif %}" href="{{ url_for('index', status='AWAITING_SUPPLIER') }}">
+    <span class="pill-dot dot-waiting" aria-hidden="true"></span>
+    Waiting for Supplier <span class="pill-count">{{ counts.AWAITING_SUPPLIER }}</span>
   </a>
   <span class="summary-sep" aria-hidden="true"></span>
-  <a class="pill-tab {% if status_filter == 'APPROVED' %}is-active{% endif %}" href="{{ url_for('index', status='APPROVED') }}">
-    Paid <span class="pill-count">{{ counts.APPROVED }}</span>
+  <a class="pill-tab pill-approved {% if status_filter in ('APPROVED', 'APPROVED_FOR_PAYMENT') %}is-active{% endif %}" href="{{ url_for('index', status='APPROVED') }}">
+    <span class="pill-dot dot-approved" aria-hidden="true"></span>
+    Approved <span class="pill-count">{{ counts.APPROVED }}</span>
   </a>
-  <a class="pill-tab {% if status_filter == 'REJECTED' %}is-active{% endif %}" href="{{ url_for('index', status='REJECTED') }}">
+  <a class="pill-tab pill-paid {% if status_filter == 'PAID' %}is-active{% endif %}" href="{{ url_for('index', status='PAID') }}">
+    <span class="pill-dot dot-paid" aria-hidden="true"></span>
+    Paid <span class="pill-count">{{ counts.PAID }}</span>
+  </a>
+  <a class="pill-tab pill-rejected {% if status_filter == 'REJECTED' %}is-active{% endif %}" href="{{ url_for('index', status='REJECTED') }}">
+    <span class="pill-dot dot-rejected" aria-hidden="true"></span>
     Rejected <span class="pill-count">{{ counts.REJECTED }}</span>
   </a>
 </nav>
@@ -74,6 +98,17 @@
       </button>
       {% if has_active_filters %}
       <a class="btn btn-sm" href="{{ url_for('index') }}">Reset</a>
+      {% endif %}
+      {% if session.get('role') == 'approver' and counts.total > 0 %}
+      <button
+        class="btn btn-sm btn-danger-outline"
+        type="button"
+        data-toggle-panel="delete-all-drawer"
+        aria-expanded="false"
+        aria-controls="delete-all-drawer"
+      >
+        Delete All
+      </button>
       {% endif %}
       <a class="btn btn-sm" href="{{ url_for('reports') }}">Reports &rarr;</a>
     </div>
@@ -158,37 +193,58 @@
         <label for="issue_date">Issue Date</label>
         <input id="issue_date" name="issue_date" type="date" value="{{ issue_date_filter }}">
       </div>
+      <label class="confirm-check filter-check">
+        <input type="checkbox" name="overdue" value="1" {% if overdue_filter == '1' %}checked{% endif %}>
+        <span>Overdue only ({{ counts.OVERDUE }})</span>
+      </label>
       <button class="btn btn-primary btn-sm" type="submit">Apply</button>
       <a class="btn btn-sm" href="{{ url_for('index') }}">Clear</a>
     </form>
   </div>
 
+  {% if session.get('role') == 'approver' and counts.total > 0 %}
+  <!-- Explicit confirmation drawer before deleting all invoices -->
+  <div id="delete-all-drawer" class="drawer-panel">
+    <form class="filter-row flex-between" method="post" action="{{ url_for('action_delete_all') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <label class="confirm-check mb-0">
+        <input type="checkbox" name="confirm_delete_all" value="1" required>
+        <span>I confirm deleting all <strong>{{ counts.total }}</strong> document(s) from the dashboard (payment files are archived; Activity Log is preserved).</span>
+      </label>
+      <button class="btn btn-danger btn-sm" type="submit">Confirm Delete All</button>
+    </form>
+  </div>
+  {% endif %}
+
   {% if session.get('role') == 'approver' %}
   <!-- Compact upload & send drawer -->
   <div id="upload-drawer" class="drawer-panel">
-    <form class="filter-row" method="post" action="{{ url_for('upload') }}" enctype="multipart/form-data" data-loading-text="Sending PDF for check...">
+    <form class="filter-row" method="post" action="{{ url_for('upload') }}" enctype="multipart/form-data" data-loading-text="Checking PDF(s)...">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div>
-        <label for="pdf_file">Choose one Invoice or Letter PDF (max 20 MB)</label>
-        <input id="pdf_file" name="pdf_file" type="file" accept=".pdf,application/pdf" required>
+        <label for="pdf_file">Choose 1 to 10 Invoice or Letter PDFs (max 20 MB each)</label>
+        <input id="pdf_file" name="pdf_file" type="file" accept=".pdf,application/pdf" multiple required>
       </div>
       <div>
         <label for="as_of">Check Date (optional)</label>
         <input id="as_of" name="as_of" type="date">
       </div>
-      <button class="btn btn-primary btn-sm" type="submit">Send PDF for Invoice Check</button>
+      <button class="btn btn-primary btn-sm" type="submit">Upload &amp; Check PDFs</button>
     </form>
     <p class="muted mt-xs mb-0">
-      Sends one PDF through Python checks and opens the invoice review page. Uses live Gemini when <code>GEMINI_API_KEY</code> is set, or saved replay samples otherwise.
+      Runs Python checks, logs runs to SQLite + MongoDB, and waits for an approver. Nothing is paid or trusted automatically.
     </p>
   </div>
   {% endif %}
 
   <div class="table-scroll">
     {% if not docs %}
-      <p class="muted empty-pad">
-        No documents here. <a href="{{ url_for('index') }}">Show all</a>
-      </p>
+      <div class="empty-state">
+        <p class="empty-state-title">{{ empty_message }}</p>
+        {% if has_active_filters %}
+          <a class="btn btn-sm" href="{{ url_for('index') }}">Show all documents</a>
+        {% endif %}
+      </div>
     {% else %}
     <table id="docs-table">
       <thead>
@@ -221,51 +277,95 @@
             {% endif %}
           </td>
           <td>
-            {% if d.status == 'APPROVED' %}
-              <span class="badge badge-ok">
-                <span class="badge-dot" aria-hidden="true"></span>Paid
-              </span>
+            {% if d.status in ('APPROVED', 'APPROVED_FOR_PAYMENT') %}
+              {% if d.payment_verified %}
+                <span class="badge badge-paid" title="Mock payment instruction verified on disk">
+                  <span class="badge-dot" aria-hidden="true"></span>Paid
+                </span>
+              {% else %}
+                <span class="badge badge-approved" title="Approved by human; mock payment instruction not verified">
+                  <span class="badge-dot" aria-hidden="true"></span>Approved
+                </span>
+              {% endif %}
             {% elif d.status == 'PENDING_APPROVAL' %}
-              <span class="badge badge-ok badge-pulse">
+              <span class="badge badge-ready badge-pulse">
                 <span class="badge-dot" aria-hidden="true"></span>Ready to Pay
               </span>
             {% elif d.status == 'REJECTED' %}
-              <span class="badge badge-bad">
+              <span class="badge badge-rejected">
                 <span class="badge-dot" aria-hidden="true"></span>Rejected
               </span>
             {% elif d.status == 'ON_HOLD' %}
-              <span class="badge badge-muted">
+              <span class="badge badge-hold">
                 <span class="badge-dot" aria-hidden="true"></span>On Hold
               </span>
             {% elif d.status == 'AWAITING_SUPPLIER' %}
-              <span class="badge badge-muted">
-                <span class="badge-dot" aria-hidden="true"></span>Waiting
+              <span class="badge badge-waiting">
+                <span class="badge-dot" aria-hidden="true"></span>Waiting for Supplier
               </span>
             {% else %}
-              <span class="badge badge-warn">
+              <span class="badge badge-review">
                 <span class="badge-dot" aria-hidden="true"></span>Needs Review
               </span>
             {% endif %}
             {% if d.overdue %}
-              <span class="badge badge-warn" title="Overdue label only — does not block payment">{{ d.overdue_days }}d overdue</span>
+              <span class="badge badge-rejected" title="Overdue warning only — does not block payment">{{ d.overdue_days }}d overdue</span>
             {% endif %}
           </td>
           <td>
-            {% set act = d.decided_action or d.proposed_action %}
-            {% if act == 'APPROVE_FOR_PAYMENT' %}
-              <span class="action-chip is-pay">{{ act|short_action }}</span>
-            {% elif act == 'REJECT' %}
-              <span class="action-chip is-reject">{{ act|short_action }}</span>
-            {% elif act == 'FLAG_AS_SUSPICIOUS' %}
-              <span class="action-chip is-hold">{{ act|short_action }}</span>
-            {% elif act == 'ASK_SUPPLIER' %}
-              <span class="action-chip is-ask">{{ act|short_action }}</span>
+            {% if d.status in ('APPROVED', 'APPROVED_FOR_PAYMENT') %}
+              <span class="action-chip {{ 'is-paid' if d.payment_verified else 'is-approved' }}">{{ 'Paid' if d.payment_verified else 'Approved' }}</span>
+            {% elif d.status == 'REJECTED' %}
+              <span class="action-chip is-reject">Rejected</span>
+            {% elif d.status == 'ON_HOLD' %}
+              <span class="action-chip is-hold">On Hold</span>
+            {% elif d.status == 'AWAITING_SUPPLIER' %}
+              <span class="action-chip is-ask">Waiting for Supplier</span>
             {% else %}
-              <span class="muted">-</span>
+              {% set act = d.proposed_action %}
+              {% if act == 'APPROVE_FOR_PAYMENT' %}
+                <span class="action-chip is-pay" title="Suggested only — waiting for a person to confirm">Suggested: {{ act|short_action }}</span>
+              {% elif act == 'REJECT' %}
+                <span class="action-chip is-reject" title="Suggested only — not rejected until a person confirms">Suggested: {{ act|short_action }}</span>
+              {% elif act == 'FLAG_AS_SUSPICIOUS' %}
+                <span class="action-chip is-hold" title="Suggested only — not on hold until a person confirms">Suggested: {{ act|short_action }}</span>
+              {% elif act == 'ASK_SUPPLIER' %}
+                <span class="action-chip is-ask" title="Suggested only — not waiting until a person confirms">Suggested: {{ act|short_action }}</span>
+              {% else %}
+                <span class="muted">-</span>
+              {% endif %}
             {% endif %}
           </td>
-          <td class="text-right">
-            <a class="btn btn-sm" href="{{ url_for('document_detail', doc_id=d.id) }}">Open</a>
+          <td class="text-right nowrap">
+            <div class="gap-row gap-row-end">
+              <a class="btn btn-sm" href="{{ url_for('document_detail', doc_id=d.id) }}">Open</a>
+              {% if session.get('role') == 'approver' %}
+              <div class="row-menu {% if loop.revindex <= 2 and docs|length > 2 %}is-dropup{% endif %}" data-row-menu>
+                <button
+                  class="row-menu-trigger"
+                  type="button"
+                  aria-haspopup="menu"
+                  aria-expanded="false"
+                  aria-label="More actions for document #{{ d.id }}"
+                  title="More actions"
+                >
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <circle cx="12" cy="5" r="1.75"/>
+                    <circle cx="12" cy="12" r="1.75"/>
+                    <circle cx="12" cy="19" r="1.75"/>
+                  </svg>
+                </button>
+                <div class="row-menu-panel" role="menu">
+                  <a class="row-menu-item" role="menuitem" href="{{ url_for('document_detail', doc_id=d.id) }}#edit-section">Edit</a>
+                  <div class="row-menu-divider" role="separator"></div>
+                  <form method="post" action="{{ url_for('action_delete_document', doc_id=d.id) }}" data-confirm="Delete document #{{ d.id }} from the dashboard? (Activity Log stays intact.)">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button class="row-menu-item row-menu-danger" role="menuitem" type="submit">Delete</button>
+                  </form>
+                </div>
+              </div>
+              {% endif %}
+            </div>
           </td>
         </tr>
         {% endfor %}

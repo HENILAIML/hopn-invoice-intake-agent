@@ -15,7 +15,7 @@ from src.config import PROMPT_VERSION, Settings
 from src.db import connect, get_document
 from src.extractor import ExtractionOutput, make_recording_key
 from src.pipeline import process_document
-from src.schemas import ModelExtractedField, ModelExtractionResult, ModelInvoiceFields
+from src.schemas import ModelExtractedField, ModelExtractionResult, ModelInvoiceFields, ModelLineItem
 from web_app import create_app
 
 OLD_IBAN = "DE97999900001111222233"
@@ -88,6 +88,7 @@ def _make_iban_invoice_pdf(
         "Due Date: 2027-01-10",
         "Currency: EUR",
         f"IBAN: {iban}",
+        "Part x 1 @ 100.00 = 100.00 VAT 21%",
         "Subtotal: EUR 100.00",
         "VAT (21%): EUR 21.00",
         "Total: EUR 121.00",
@@ -147,6 +148,15 @@ def _invoice_ext(inv_num: str, iban: str, *, inv_date: str = "2026-12-10") -> Mo
             subtotal=_f("100.00", "Subtotal: EUR 100.00"),
             vat_amount=_f("21.00", "VAT (21%): EUR 21.00"),
             total=_f("121.00", "Total: EUR 121.00"),
+            line_items=[
+                ModelLineItem(
+                    description=_f("Part", "Part"),
+                    quantity=_f("1", "x 1"),
+                    unit_price=_f("100.00", "@ 100.00"),
+                    line_total=_f("100.00", "= 100.00"),
+                    vat_rate=_f("21%", "VAT 21%"),
+                )
+            ],
         ),
     )
 
@@ -508,9 +518,9 @@ def test_edit_after_reject_on_hold_waiting_keeps_approved_locked(
     )
     assert "Rejected" in r_rej.get_data(as_text=True)
 
-    # While still REJECTED, 'Fix a Value' form IS visible (unlike Paid)
+    # While still REJECTED, full 'Edit Document Details' form IS visible (unlike viewer)
     rej_html = client.get(f"/documents/{r4['document_id']}").get_data(as_text=True)
-    assert "Save Fix &amp; Recheck" in rej_html
+    assert "Save Changes &amp; Recheck" in rej_html
 
     # Direct approve on REJECTED without fixing/reopening is STILL refused
     r_direct = client.post(f"/documents/{r4['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
@@ -553,6 +563,7 @@ def test_add_new_verified_supplier_unlocks_payment_and_blocks_duplicates(
         "Due Date: 2027-01-20",
         "Currency: EUR",
         f"IBAN: {new_sup_iban}",
+        "Item x 1 @ 100.00 = 100.00 VAT 21%",
         "Subtotal: EUR 100.00",
         "VAT (21%): EUR 21.00",
         "Total: EUR 121.00",
@@ -578,6 +589,15 @@ def test_add_new_verified_supplier_unlocks_payment_and_blocks_duplicates(
             subtotal=_f("100.00", "Subtotal: EUR 100.00"),
             vat_amount=_f("21.00", "VAT (21%): EUR 21.00"),
             total=_f("121.00", "Total: EUR 121.00"),
+            line_items=[
+                ModelLineItem(
+                    description=_f("Item", "Item"),
+                    quantity=_f("1", "x 1"),
+                    unit_price=_f("100.00", "@ 100.00"),
+                    line_total=_f("100.00", "= 100.00"),
+                    vat_rate=_f("21%", "VAT 21%"),
+                )
+            ],
         ),
     )
     res = process_document(pdf, db_path=seeded_db, extractor=_SingleResultExtractor(ext), as_of=date(2026, 12, 26))
@@ -651,7 +671,7 @@ def test_reopen_approved_archives_payment_keeps_audit_and_reruns_checks(
         data={"csrf_token": tok, "reason": "Need to update payment reference"},
         follow_redirects=True,
     )
-    assert "Reopened from Paid to Ready to Pay." in r_reopen.get_data(as_text=True)
+    assert "Reopened from Approved to Ready to Pay." in r_reopen.get_data(as_text=True)
     assert not pay_file.exists()
     archived = list((settings.outbox_dir / "superseded").glob(f"payment_doc_{r1['document_id']}_*.json"))
     assert len(archived) == 1
@@ -668,7 +688,442 @@ def test_reopen_approved_archives_payment_keeps_audit_and_reruns_checks(
     )
     edit_html = r_edit.get_data(as_text=True)
     assert "Updated Payment Reference." in edit_html
-    assert "payment_reference" not in edit_html.split('name="field_path"')[0]
+    assert "payment_reference" not in edit_html.split('id="edit-section"')[0]
     r_repay = client.post(f"/documents/{r1['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
     assert "Paid" in r_repay.get_data(as_text=True)
     assert pay_file.exists()
+
+
+def test_approver_edit_and_override_blank_rejected_and_approved_docs(
+    seeded_db: Path, tmp_path: Path, sample_fake_extractor, samples_dir: Path
+) -> None:
+    """Verify full approver edit & override flow on blank PDF, rejected doc, and approved doc.
+
+    Checks:
+    - Viewer gets 403 on /edit-all and /decide and sees no Edit/Approve controls.
+    - Blank PDF (FAILED) can be edited (all fields), rechecked, approved while incomplete
+      (no payment file created; shows missing Supplier/Amount/IBAN), then completed & approved
+      (payment file created with masked IBAN only).
+    - Rejected document can be approved anyway with reason despite failed/skipped checks,
+      logging who, when, reason, failed checks, and old/new values in Activity Log.
+    - Approved document with existing payment instruction warns & blocks edits/decision changes
+      unless double-payment confirmation checkbox is sent; when confirmed, archives old file.
+    """
+    blank_pdf = tmp_path / "blank_page.pdf"
+    bdoc = fitz.open()
+    bdoc.new_page()
+    bdoc.save(str(blank_pdf))
+    bdoc.close()
+
+    r_blank = process_document(blank_pdf, db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    assert r_blank["status"] == "FAILED"
+    r_rej_src = process_document(samples_dir / "04_bad_arithmetic_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    r_app_src = process_document(samples_dir / "01_invoice_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+
+    app, settings = _make_test_app(seeded_db, tmp_path)
+    client = app.test_client()
+
+    # 1. Viewer RBAC: read-only, 403 on override routes
+    _login(client, "bob", "viewer-pass-test")
+    viewer_html = client.get(f"/documents/{r_blank['document_id']}").get_data(as_text=True)
+    assert "Approve Anyway" not in viewer_html
+    assert "Save Changes &amp; Recheck" not in viewer_html
+    v_tok = _extract_csrf(viewer_html)
+    assert client.post(f"/documents/{r_blank['document_id']}/edit-all", data={"csrf_token": v_tok, "supplier_name": "X", "reason": "nope"}).status_code == 403
+    assert client.post(f"/documents/{r_blank['document_id']}/decide", data={"csrf_token": v_tok, "action": "APPROVE_FOR_PAYMENT", "reason": "nope"}).status_code == 403
+
+    # Log in as approver
+    _login(client, "alice", "approver-pass-test")
+    tok = _extract_csrf(client.get(f"/documents/{r_blank['document_id']}").get_data(as_text=True))
+
+    # 2. Blank PDF: Edit button visible, direct Approve is HARD-BLOCKED until Supplier/Amount/Currency/IBAN filled
+    blank_html = client.get(f"/documents/{r_blank['document_id']}").get_data(as_text=True)
+    assert 'href="#edit-section"' in blank_html
+    assert "btn-back" in blank_html and "Back to Documents" in blank_html
+    assert "Payment blocked (server-enforced)" in blank_html
+    assert "Supplier, Amount, Currency, IBAN" in blank_html
+
+    res_inc = client.post(
+        f"/documents/{r_blank['document_id']}/decide",
+        data={"csrf_token": tok, "action": "APPROVE_FOR_PAYMENT", "reason": "Try approve blank"},
+        follow_redirects=True,
+    )
+    inc_html = res_inc.get_data(as_text=True)
+    assert "Payment blocked" in inc_html
+    assert "Supplier, Amount, Currency, IBAN" in inc_html
+    assert not (settings.outbox_dir / f"payment_doc_{r_blank['document_id']}.json").exists()
+
+    # Fill all fields on blank PDF -> checks rerun -> approve with reason + second confirmation creates payment JSON
+    res_edit_blank = client.post(
+        f"/documents/{r_blank['document_id']}/edit-all",
+        data={
+            "csrf_token": tok,
+            "supplier_name": "Northstar Components Ltd",
+            "invoice_number": "BLANK-100",
+            "invoice_date": "2026-12-20",
+            "due_date": "2027-01-20",
+            "currency": "EUR",
+            "subtotal": "100.00",
+            "discount": "0.00",
+            "charges": "0.00",
+            "vat_amount": "21.00",
+            "total": "121.00",
+            "iban": OLD_IBAN,
+            "reason": "Typed values from physical copy",
+        },
+        follow_redirects=True,
+    )
+    edit_blank_html = res_edit_blank.get_data(as_text=True)
+    assert "Saved edits" in edit_blank_html
+    assert OLD_IBAN not in edit_blank_html  # full IBAN must stay hidden!
+
+    res_pay_blank = client.post(
+        f"/documents/{r_blank['document_id']}/decide",
+        data={"csrf_token": tok, "action": "APPROVE_FOR_PAYMENT", "reason": "Verified manually", "confirm_override": "1"},
+        follow_redirects=True,
+    )
+    assert "mock payment instruction created (Paid)" in res_pay_blank.get_data(as_text=True)
+    blank_pay = settings.outbox_dir / f"payment_doc_{r_blank['document_id']}.json"
+    assert blank_pay.exists()
+    assert OLD_IBAN not in blank_pay.read_text(encoding="utf-8")
+
+    # 3. Rejected document with arithmetic error: requires reason AND second confirmation to override
+    client.post(
+        f"/documents/{r_rej_src['document_id']}/decide",
+        data={"csrf_token": tok, "action": "REJECT", "reason": "Initial rejection test"},
+        follow_redirects=True,
+    )
+    res_rej_no_reason = client.post(
+        f"/documents/{r_rej_src['document_id']}/decide",
+        data={"csrf_token": tok, "action": "APPROVE_FOR_PAYMENT", "reason": "   "},
+        follow_redirects=True,
+    )
+    assert "reason is required" in res_rej_no_reason.get_data(as_text=True).lower()
+
+    res_rej_no_confirm = client.post(
+        f"/documents/{r_rej_src['document_id']}/decide",
+        data={"csrf_token": tok, "action": "APPROVE_FOR_PAYMENT", "reason": "Confirmed by CFO override"},
+        follow_redirects=True,
+    )
+    assert "second confirmation" in res_rej_no_confirm.get_data(as_text=True).lower()
+
+    res_rej_ok = client.post(
+        f"/documents/{r_rej_src['document_id']}/decide",
+        data={"csrf_token": tok, "action": "APPROVE_FOR_PAYMENT", "reason": "Confirmed by CFO override", "confirm_override": "1"},
+        follow_redirects=True,
+    )
+    rej_ok_html = res_rej_ok.get_data(as_text=True)
+    assert "mock payment instruction created (Paid)" in rej_ok_html
+    assert (settings.outbox_dir / f"payment_doc_{r_rej_src['document_id']}.json").exists()
+
+    # 4. Approved document with existing payment instruction: warns & requires confirmation before changing
+    client.post(
+        f"/documents/{r_app_src['document_id']}/decide",
+        data={"csrf_token": tok, "action": "APPROVE_FOR_PAYMENT", "reason": "Clean approval"},
+        follow_redirects=True,
+    )
+    app_pay = settings.outbox_dir / f"payment_doc_{r_app_src['document_id']}.json"
+    assert app_pay.exists()
+
+    app_html = client.get(f"/documents/{r_app_src['document_id']}").get_data(as_text=True)
+    assert "Payment instruction already exists" in app_html
+
+    # Without confirmation checkbox -> refused (prevents double payment)
+    res_no_conf_edit = client.post(
+        f"/documents/{r_app_src['document_id']}/edit-all",
+        data={"csrf_token": tok, "payment_reference": "NEW-REF", "reason": "Try edit without confirm"},
+        follow_redirects=True,
+    )
+    assert "not paid twice" in res_no_conf_edit.get_data(as_text=True)
+    assert app_pay.exists()
+
+    # With confirmation checkbox -> archives old file & updates field & reruns checks
+    res_conf_edit = client.post(
+        f"/documents/{r_app_src['document_id']}/edit-all",
+        data={"csrf_token": tok, "payment_reference": "NEW-REF-2", "reason": "Updated ref", "confirm_replace_payment": "1"},
+        follow_redirects=True,
+    )
+    assert "archived to prevent double payment" in res_conf_edit.get_data(as_text=True)
+    assert not app_pay.exists()
+    archived = list((settings.outbox_dir / "superseded").glob(f"payment_doc_{r_app_src['document_id']}_*.json"))
+    assert len(archived) == 1
+
+    # Change decision to Put on Hold
+    res_hold = client.post(
+        f"/documents/{r_app_src['document_id']}/decide",
+        data={"csrf_token": tok, "action": "FLAG_AS_SUSPICIOUS", "reason": "Hold pending review"},
+        follow_redirects=True,
+    )
+    assert "Put on Hold" in res_hold.get_data(as_text=True)
+
+    # 5. Activity Log shows who, reason, failed checks, missing payment fields, and old -> new values (no full IBAN)
+    audit_html = client.get("/audit").get_data(as_text=True)
+    assert "alice" in audit_html
+    assert "Confirmed by CFO override" in audit_html
+    assert "Typed values from physical copy" in audit_html
+    assert "NEW-REF-2" in audit_html
+    assert OLD_IBAN not in audit_html
+    assert NEW_IBAN not in audit_html
+
+
+def test_delete_single_and_delete_all_preserves_audit_and_archives_payment(
+    seeded_db: Path, tmp_path: Path, sample_fake_extractor, samples_dir: Path
+) -> None:
+    """Verify soft-delete single & delete-all keep audit_log intact, archive payments, and block viewers."""
+    r1 = process_document(samples_dir / "01_invoice_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    r2 = process_document(samples_dir / "02_invoice_supplier_b.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+
+    app, settings = _make_test_app(seeded_db, tmp_path)
+    client = app.test_client()
+
+    # Viewer cannot delete (403) and sees no Delete button
+    _login(client, "bob", "viewer-pass-test")
+    v_home = client.get("/").get_data(as_text=True)
+    assert "Delete All" not in v_home
+    v_tok = _extract_csrf(v_home)
+    assert client.post(f"/documents/{r1['document_id']}/delete", data={"csrf_token": v_tok}).status_code == 403
+    assert client.post("/documents/delete-all", data={"csrf_token": v_tok, "confirm_delete_all": "1"}).status_code == 403
+
+    # Approver approves #1 -> payment file exists -> deletes #1 -> archived & removed from list
+    _login(client, "alice", "approver-pass-test")
+    tok = _extract_csrf(client.get("/").get_data(as_text=True))
+    client.post(f"/documents/{r1['document_id']}/approve", data={"csrf_token": tok}, follow_redirects=True)
+    pay1 = settings.outbox_dir / f"payment_doc_{r1['document_id']}.json"
+    assert pay1.exists()
+
+    res_del1 = client.post(f"/documents/{r1['document_id']}/delete", data={"csrf_token": tok}, follow_redirects=True)
+    home1 = res_del1.get_data(as_text=True)
+    assert "Deleted document #1" in home1
+    assert "01_invoice_supplier_a.pdf" not in home1
+    assert "02_invoice_supplier_b.pdf" in home1
+    assert not pay1.exists()
+    assert len(list((settings.outbox_dir / "superseded").glob(f"payment_doc_{r1['document_id']}_*.json"))) == 1
+    assert client.get(f"/documents/{r1['document_id']}").status_code == 404
+
+    # Delete All without confirmation checkbox is refused
+    res_no_conf = client.post("/documents/delete-all", data={"csrf_token": tok}, follow_redirects=True)
+    assert "confirmation box" in res_no_conf.get_data(as_text=True)
+    assert "02_invoice_supplier_b.pdf" in res_no_conf.get_data(as_text=True)
+
+    # Delete All with confirmation removes remaining doc & keeps Activity Log
+    res_all = client.post("/documents/delete-all", data={"csrf_token": tok, "confirm_delete_all": "1"}, follow_redirects=True)
+    all_html = res_all.get_data(as_text=True)
+    assert "Deleted 1 document(s)" in all_html
+    assert "No documents yet. Upload a PDF to get started." in all_html
+    audit_html = client.get("/audit").get_data(as_text=True)
+    assert "Deleted" in audit_html
+    assert "SQLite (0 docs)" in all_html
+    assert "MongoDB:" in all_html
+
+
+def test_batch_upload_proposes_only_never_auto_executes_or_auto_trusts(
+    seeded_db: Path, tmp_path: Path
+) -> None:
+    """Uploading multiple PDFs NEVER auto-adds unknown suppliers and NEVER auto-executes payments."""
+    new_sup_iban = "DE97999900001111222233"
+    p_new = tmp_path / "new_clean.pdf"
+    p_dup = tmp_path / "new_dup.pdf"
+    for p, inv_no in ((p_new, "AUTO-1"), (p_dup, "AUTO-1")):
+        d = fitz.open()
+        pg = d.new_page()
+        for i, ln in enumerate([
+            "INVOICE",
+            "Supplier: AutoVendor Test B.V.",
+            f"Invoice Number: {inv_no}",
+            "Invoice Date: 2026-12-20",
+            "Due Date: 2027-01-20",
+            "Currency: EUR",
+            f"IBAN: {new_sup_iban}",
+            "Subtotal: EUR 100.00",
+            "VAT (21%): EUR 21.00",
+            "Total: EUR 121.00",
+        ]):
+            pg.insert_text((50, 72 + i * 18), ln, fontsize=10)
+        d.save(str(p))
+        d.close()
+
+    def _f(v, q):
+        return ModelExtractedField(value=v, evidence=q, page=1)
+
+    ext = ModelExtractionResult(
+        document_type="invoice",
+        document_type_evidence="INVOICE",
+        document_type_page=1,
+        invoice=ModelInvoiceFields(
+            supplier_name=_f("AutoVendor Test B.V.", "Supplier: AutoVendor Test B.V."),
+            invoice_number=_f("AUTO-1", "Invoice Number: AUTO-1"),
+            invoice_date=_f("2026-12-20", "Invoice Date: 2026-12-20"),
+            due_date=_f("2027-01-20", "Due Date: 2027-01-20"),
+            currency=_f("EUR", "Currency: EUR"),
+            iban=_f(new_sup_iban, f"IBAN: {new_sup_iban}"),
+            subtotal=_f("100.00", "Subtotal: EUR 100.00"),
+            vat_amount=_f("21.00", "VAT (21%): EUR 21.00"),
+            total=_f("121.00", "Total: EUR 121.00"),
+            line_items=[
+                ModelLineItem(
+                    description=_f("Item", "Item"),
+                    quantity=_f("1", "x 1"),
+                    unit_price=_f("100.00", "@ 100.00"),
+                    line_total=_f("100.00", "= 100.00"),
+                    vat_rate=_f("21%", "VAT 21%"),
+                )
+            ],
+        ),
+    )
+
+    app, settings = _make_test_app(
+        seeded_db, tmp_path, extractor_factory=lambda _cfg: _SingleResultExtractor(ext)
+    )
+    client = app.test_client()
+    _login(client, "alice", "approver-pass-test")
+    tok = _extract_csrf(client.get("/").get_data(as_text=True))
+
+    # Reject > 10 files cleanly
+    too_many = [(io.BytesIO(b"%PDF-1.4\n"), f"f{i}.pdf") for i in range(11)]
+    r_11 = client.post("/upload", data={"csrf_token": tok, "pdf_file": too_many}, content_type="multipart/form-data", follow_redirects=True)
+    assert "between 1 and 10" in r_11.get_data(as_text=True)
+
+    # Batch upload 2 PDFs -> strictly awaits human approval; zero auto-trust; zero payment files!
+    res = client.post(
+        "/upload",
+        data={
+            "csrf_token": tok,
+            "as_of": "2026-12-26",
+            "pdf_file": [
+                (io.BytesIO(p_new.read_bytes()), "auto_1.pdf"),
+                (io.BytesIO(p_dup.read_bytes()), "auto_1_dup.pdf"),
+            ],
+        },
+        content_type="multipart/form-data",
+        follow_redirects=True,
+    )
+    html = res.get_data(as_text=True)
+    assert "Nothing was executed" in html
+    assert "Needs Review" in html
+    assert new_sup_iban not in html
+    assert not (settings.outbox_dir / "payment_doc_1.json").exists()
+    assert not (settings.outbox_dir / "payment_doc_2.json").exists()
+
+    # Unknown supplier must NOT have been auto-added to trusted_suppliers
+    conn = connect(seeded_db)
+    try:
+        sup = conn.execute("SELECT * FROM trusted_suppliers WHERE name = 'AutoVendor Test B.V.'").fetchone()
+        assert sup is None
+    finally:
+        conn.close()
+
+
+def _parse_tab_counts(html: str) -> dict[str, int]:
+    """Parse exact label -> count mapping from the Documents page status tab bar."""
+    pairs = re.findall(
+        r'<a class="pill-tab[^"]*"[^>]*>\s*(?:<span class="pill-dot[^"]*"[^>]*></span>\s*)?([^<]+?)\s*<span class="pill-count">(\d+)</span>',
+        html,
+    )
+    return {label.strip(): int(cnt) for label, cnt in pairs}
+
+
+def test_eight_status_tabs_exact_counts_and_transitions(
+    seeded_db: Path, tmp_path: Path, sample_fake_extractor, samples_dir: Path
+) -> None:
+    """Verify all 8 mutually exclusive tabs, exact counts, friendly empty states, and human transitions."""
+    r1 = process_document(samples_dir / "01_invoice_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    r3 = process_document(samples_dir / "03_duplicate_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    r4 = process_document(samples_dir / "04_bad_arithmetic_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    r5 = process_document(samples_dir / "05_bank_change_letter_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+
+    app, settings = _make_test_app(seeded_db, tmp_path)
+    client = app.test_client()
+    _login(client, "alice", "approver-pass-test")
+
+    all_html = client.get("/").get_data(as_text=True)
+    tabs = _parse_tab_counts(all_html)
+    expected_labels = [
+        "All",
+        "Ready to Pay",
+        "Needs Review",
+        "On Hold",
+        "Waiting for Supplier",
+        "Approved",
+        "Paid",
+        "Rejected",
+    ]
+    assert list(tabs.keys()) == expected_labels
+    assert tabs == {
+        "All": 4,
+        "Ready to Pay": 1,
+        "Needs Review": 3,
+        "On Hold": 0,
+        "Waiting for Supplier": 0,
+        "Approved": 0,
+        "Paid": 0,
+        "Rejected": 0,
+    }
+    assert sum(tabs[k] for k in expected_labels[1:]) == tabs["All"]
+
+    # Suggested Reject / Put on Hold stay under Needs Review and are clearly labeled as suggestions
+    assert "Suggested: Reject" in all_html
+    assert "Suggested: Put on Hold" in all_html
+    assert "Suggested: Message Supplier" in all_html
+
+    # Empty tabs show friendly messages
+    assert "No documents are on hold right now." in client.get("/?status=ON_HOLD").get_data(as_text=True)
+    assert "Not waiting on any suppliers right now." in client.get("/?status=AWAITING_SUPPLIER").get_data(as_text=True)
+    assert "No approved documents are waiting for payment verification." in client.get("/?status=APPROVED").get_data(as_text=True)
+    assert "No documents have been verified as paid yet." in client.get("/?status=PAID").get_data(as_text=True)
+    assert "No rejected documents." in client.get("/?status=REJECTED").get_data(as_text=True)
+
+    # Confirm decision buttons on detail page include Message Supplier, Put on Hold, and Reject
+    d3_html = client.get(f"/documents/{r3['document_id']}").get_data(as_text=True)
+    assert "Message Supplier" in d3_html and 'value="ASK_SUPPLIER"' in d3_html
+    tok = _extract_csrf(d3_html)
+
+    # Click Reject on duplicate (#3) -> moves to Rejected only
+    client.post(
+        f"/documents/{r3['document_id']}/decide",
+        data={"csrf_token": tok, "action": "REJECT", "reason": "Confirmed duplicate"},
+        follow_redirects=True,
+    )
+    # Click Put on Hold on bank-change letter (#5) -> moves to On Hold only
+    client.post(
+        f"/documents/{r5['document_id']}/decide",
+        data={"csrf_token": tok, "action": "FLAG_AS_SUSPICIOUS", "reason": "Waiting for callback"},
+        follow_redirects=True,
+    )
+    # Click Message Supplier on bad arithmetic invoice (#4) -> moves to Waiting for Supplier only
+    client.post(
+        f"/documents/{r4['document_id']}/decide",
+        data={"csrf_token": tok, "action": "ASK_SUPPLIER", "reason": "Ask supplier to fix total"},
+        follow_redirects=True,
+    )
+    # Click Approve on clean invoice (#1) -> payment file verified on disk -> moves to Paid (not Approved)
+    client.post(
+        f"/documents/{r1['document_id']}/decide",
+        data={"csrf_token": tok, "action": "APPROVE_FOR_PAYMENT", "reason": "All checks passed"},
+        follow_redirects=True,
+    )
+
+    tabs_after = _parse_tab_counts(client.get("/").get_data(as_text=True))
+    assert tabs_after == {
+        "All": 4,
+        "Ready to Pay": 0,
+        "Needs Review": 0,
+        "On Hold": 1,
+        "Waiting for Supplier": 1,
+        "Approved": 0,
+        "Paid": 1,
+        "Rejected": 1,
+    }
+    assert "03_duplicate_supplier_a.pdf" in client.get("/?status=REJECTED").get_data(as_text=True)
+    assert "05_bank_change_letter_supplier_a.pdf" in client.get("/?status=ON_HOLD").get_data(as_text=True)
+    assert "04_bad_arithmetic_supplier_a.pdf" in client.get("/?status=AWAITING_SUPPLIER").get_data(as_text=True)
+    assert "01_invoice_supplier_a.pdf" in client.get("/?status=PAID").get_data(as_text=True)
+    assert "01_invoice_supplier_a.pdf" not in client.get("/?status=APPROVED").get_data(as_text=True)
+
+    # If the verified payment file is missing on disk, #1 moves to Approved (NOT Paid)
+    pay_file = settings.outbox_dir / f"payment_doc_{r1['document_id']}.json"
+    assert pay_file.exists()
+    pay_file.unlink()
+    tabs_unverified = _parse_tab_counts(client.get("/").get_data(as_text=True))
+    assert tabs_unverified["Approved"] == 1 and tabs_unverified["Paid"] == 0
+    assert "01_invoice_supplier_a.pdf" in client.get("/?status=APPROVED").get_data(as_text=True)
+    assert "01_invoice_supplier_a.pdf" not in client.get("/?status=PAID").get_data(as_text=True)

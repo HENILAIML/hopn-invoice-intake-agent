@@ -9,7 +9,9 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from src.checks import ChecksSummary
+from decimal import Decimal
+
+from src.checks import ChecksSummary, parse_decimal
 from src.schemas import (
     REQUIRED_BANK_CHANGE_FIELDS,
     REQUIRED_INVOICE_FIELDS,
@@ -17,13 +19,17 @@ from src.schemas import (
     VerifiedField,
 )
 
-# Priority order matching Section 7 of the specification (highest row wins).
+# Strict priority order (highest row wins):
+# 1. Flag as suspicious (hidden/visible instruction, changed/invalid IBAN, reused invoice number w/ different amount)
+# 2. Reject (confirmed duplicate)
+# 3. Ask supplier (unknown supplier, missing/unreadable data, conflicting totals, wrong maths, invalid dates, possible duplicate)
+# 4. Approve for payment (all required checks pass; overdue is only a warning label)
 PRIORITY_RULES: list[tuple[set[str], str, str, str]] = [
     (
-        {"confirmed_duplicate"},
-        "REJECT",
+        {"hidden_text", "instruction_to_reader"},
+        "FLAG_AS_SUSPICIOUS",
         "FLAGGED",
-        "Proposed REJECT because this document is a confirmed duplicate of an earlier document.",
+        "Proposed FLAG_AS_SUSPICIOUS because hidden text or an instruction to the reader was detected.",
     ),
     (
         {"bank_change_announced", "iban_mismatch", "invalid_iban"},
@@ -32,16 +38,22 @@ PRIORITY_RULES: list[tuple[set[str], str, str, str]] = [
         "Proposed FLAG_AS_SUSPICIOUS to verify bank details through a previously known supplier contact.",
     ),
     (
-        {"hidden_text", "instruction_to_reader"},
+        {"reused_number_diff_amount"},
         "FLAG_AS_SUSPICIOUS",
         "FLAGGED",
-        "Proposed FLAG_AS_SUSPICIOUS because hidden text or an instruction to the reader was detected.",
+        "Proposed FLAG_AS_SUSPICIOUS because this invoice number was already used with a different amount or currency.",
+    ),
+    (
+        {"confirmed_duplicate"},
+        "REJECT",
+        "FLAGGED",
+        "Proposed REJECT because this document is a confirmed duplicate of an earlier document.",
     ),
     (
         {"unknown_supplier", "no_trusted_iban"},
-        "FLAG_AS_SUSPICIOUS",
+        "ASK_SUPPLIER",
         "FLAGGED",
-        "Proposed FLAG_AS_SUSPICIOUS because the supplier is unknown or has no trusted IBAN on file.",
+        "Proposed ASK_SUPPLIER because the supplier is unknown or has no trusted IBAN on file.",
     ),
     (
         {
@@ -149,6 +161,31 @@ def propose_action(extraction: VerifiedExtractionResult, summary: ChecksSummary)
                 overdue=summary.overdue,
                 overdue_days=summary.overdue_days,
             )
+
+    # Zero or negative invoice totals must never become Ready to Pay.
+    if extraction.document_type == "invoice" and extraction.invoice is not None:
+        total_val = parse_decimal(extraction.invoice.total.value)
+        if total_val is not None and total_val <= Decimal("0"):
+            return Proposal(
+                proposed_action="ASK_SUPPLIER",
+                status="FLAGGED",
+                reason="Needs review because the invoice total is zero or negative and cannot be paid automatically.",
+                confidence=confidence,
+                overdue=summary.overdue,
+                overdue_days=summary.overdue_days,
+            )
+
+    # Any skipped required check keeps the document in Needs Review (never Ready to Pay).
+    skipped_checks = [c.name for c in summary.checks if c.status == "NOT_RUN"]
+    if skipped_checks:
+        return Proposal(
+            proposed_action="ASK_SUPPLIER",
+            status="NEEDS_CLARIFICATION",
+            reason=f"Needs review because required check(s) were skipped: {', '.join(skipped_checks)}.",
+            confidence=confidence,
+            overdue=summary.overdue,
+            overdue_days=summary.overdue_days,
+        )
 
     if summary.overdue:
         reason = (

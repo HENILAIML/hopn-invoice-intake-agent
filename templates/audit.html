@@ -152,12 +152,29 @@
               {% endif %}
             </div>
             {% if e.execution_result %}
-              <div><strong>Result:</strong> {{ e.execution_result }}</div>
+              <div><strong>Result:</strong> {{ e.execution_result|plain_english }}</div>
             {% endif %}
             {% if e.override_reason or e.reason %}
-              <div class="muted">{{ e.override_reason or e.reason }}</div>
+              <div class="muted">{{ (e.override_reason or e.reason)|plain_english }}</div>
             {% endif %}
-            {% if not e.execution_result and not e.override_reason and not e.reason %}
+            {% if e.change_lines %}
+              <div class="mt-xs">
+                <strong>Changes:</strong>
+                {% for cl in e.change_lines %}
+                  <div class="mono muted">{{ cl }}</div>
+                {% endfor %}
+              </div>
+            {% endif %}
+            {% if e.failed_checks_labels %}
+              <div class="muted mt-xs"><strong>Failed checks:</strong> {{ e.failed_checks_labels|join(', ') }}</div>
+            {% endif %}
+            {% if e.skipped_checks_labels %}
+              <div class="muted mt-xs"><strong>Skipped checks:</strong> {{ e.skipped_checks_labels|join(', ') }}</div>
+            {% endif %}
+            {% if e.missing_payment_fields %}
+              <div class="muted mt-xs"><strong>Missing for payment:</strong> {{ e.missing_payment_fields|join(', ') }}</div>
+            {% endif %}
+            {% if not e.execution_result and not e.override_reason and not e.reason and not e.change_lines %}
               <span class="muted">-</span>
             {% endif %}
           </td>

@@ -146,6 +146,60 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
+  // 6. Auto-open a <details> section when clicking a shortcut link or arriving with #edit-section
+  const openDetailsById = (targetId) => {
+    const details = targetId ? document.getElementById(targetId) : null;
+    if (details && details.tagName === "DETAILS") {
+      details.open = true;
+      details.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  };
+  document.querySelectorAll("[data-open-details]").forEach((link) => {
+    link.addEventListener("click", () => {
+      openDetailsById(link.getAttribute("data-open-details"));
+    });
+  });
+  if (window.location.hash === "#edit-section") {
+    openDetailsById("edit-section");
+  }
+
+  // 7. Compact three-dots row action menus on the Documents list
+  const allRowMenus = Array.from(document.querySelectorAll("[data-row-menu]"));
+  const closeAllRowMenus = (except) => {
+    allRowMenus.forEach((m) => {
+      if (m !== except) {
+        m.classList.remove("is-open");
+        const trig = m.querySelector(".row-menu-trigger");
+        if (trig) trig.setAttribute("aria-expanded", "false");
+      }
+    });
+  };
+  allRowMenus.forEach((menu) => {
+    const trigger = menu.querySelector(".row-menu-trigger");
+    if (!trigger) return;
+    trigger.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const willOpen = !menu.classList.contains("is-open");
+      closeAllRowMenus(menu);
+      menu.classList.toggle("is-open", willOpen);
+      trigger.setAttribute("aria-expanded", willOpen ? "true" : "false");
+    });
+  });
+  document.addEventListener("click", () => closeAllRowMenus());
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") closeAllRowMenus();
+  });
+
+  // 8. Confirm prompt for destructive actions like Delete (CSP script-src 'self' safe)
+  document.querySelectorAll("form[data-confirm]").forEach((form) => {
+    form.addEventListener("submit", (ev) => {
+      const msg = form.getAttribute("data-confirm") || "Are you sure?";
+      if (!window.confirm(msg)) {
+        ev.preventDefault();
+      }
+    });
+  });
+
   // 5. Auto-dismiss flash banners smoothly on click
   document.querySelectorAll(".flash").forEach((el) => {
     el.addEventListener("click", () => {

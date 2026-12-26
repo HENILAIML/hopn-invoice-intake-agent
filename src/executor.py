@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from src.db import append_audit, connect, utc_now_iso
+from src.checks import normalize_iban, parse_decimal, validate_iban_stdnum
+from src.db import append_audit, connect, find_executed_payment_duplicate, utc_now_iso
 
 
 class ExecutionRefusedError(Exception):
@@ -98,6 +101,59 @@ def execute_approved_action(
             if expected_action == "APPROVE_FOR_PAYMENT":
                 if doc["document_type"] == "supplier_letter":
                     raise ExecutionRefusedError("Execution refused: a supplier letter can never be paid.")
+                # Pre-execution safety recheck (defense in depth — enforces hard payment rules even if called directly)
+                if not (doc["supplier_name"] or "").strip():
+                    raise ExecutionRefusedError("Execution refused: supplier name is missing.")
+                if not (doc["total"] or "").strip():
+                    raise ExecutionRefusedError("Execution refused: invoice amount is missing.")
+                total_dec = parse_decimal(doc["total"])
+                if total_dec is not None and total_dec <= Decimal("0"):
+                    raise ExecutionRefusedError("Execution refused: zero or negative invoice total cannot be paid.")
+                if re.search(r"\bcredit\s+note\b", doc["visible_text"] or "", re.IGNORECASE):
+                    raise ExecutionRefusedError("Execution refused: credit notes cannot be paid.")
+                if conn.execute(
+                    "SELECT 1 FROM findings WHERE document_id = ? AND resolved = 0 AND code = 'credit_note_or_negative'",
+                    (doc_id,),
+                ).fetchone():
+                    raise ExecutionRefusedError("Execution refused: credit note or negative amount cannot be paid.")
+                if not (doc["currency"] or "").strip():
+                    raise ExecutionRefusedError("Execution refused: currency is missing.")
+                raw_ext = doc["verified_extraction_json"]
+                ext_iban_raw = ""
+                if raw_ext:
+                    ext_obj = json.loads(raw_ext)
+                    inv_obj = ext_obj.get("invoice") or {}
+                    iban_fld = inv_obj.get("iban") or {}
+                    if isinstance(iban_fld, dict) and iban_fld.get("value"):
+                        ext_iban_raw = str(iban_fld["value"])
+                if not ext_iban_raw:
+                    raise ExecutionRefusedError("Execution refused: invoice IBAN is missing.")
+                iban_ok, iban_msg = validate_iban_stdnum(ext_iban_raw)
+                if not iban_ok:
+                    raise ExecutionRefusedError(f"Execution refused: invalid IBAN ({iban_msg}).")
+                if doc["matched_supplier_id"] is None:
+                    raise ExecutionRefusedError("Execution refused: supplier is not verified in trusted directory.")
+                sup_row = conn.execute(
+                    "SELECT trusted_iban FROM trusted_suppliers WHERE id = ?",
+                    (doc["matched_supplier_id"],),
+                ).fetchone()
+                trusted_now = normalize_iban(sup_row["trusted_iban"]) if sup_row else ""
+                if not trusted_now or normalize_iban(ext_iban_raw) != trusted_now:
+                    raise ExecutionRefusedError(
+                        "Execution refused: invoice IBAN does not match the current trusted supplier IBAN."
+                    )
+                prev_paid_id = find_executed_payment_duplicate(
+                    conn,
+                    sha256=doc["sha256"],
+                    norm_sup=doc["normalized_supplier"],
+                    norm_num=doc["normalized_invoice_number"],
+                    exclude_doc_id=doc_id,
+                )
+                if prev_paid_id is not None:
+                    raise ExecutionRefusedError(
+                        f"Execution refused: this invoice was already executed for payment (document #{prev_paid_id})."
+                    )
+
                 out_file = outbox_dir / f"payment_doc_{doc_id}.json"
                 payload = {
                     "type": "MOCK_PAYMENT_INSTRUCTION",
@@ -114,6 +170,8 @@ def execute_approved_action(
                     "note": "Mock local payment instruction only. No real transfer occurred.",
                 }
                 _atomic_write_text(out_file, json.dumps(payload, indent=2) + "\n")
+                if not out_file.exists() or out_file.stat().st_size == 0:
+                    raise OSError("Payment instruction file verification failed after write.")
                 output_path = str(out_file)
                 result_msg = f"Wrote mock payment instruction to {out_file.name}"
 

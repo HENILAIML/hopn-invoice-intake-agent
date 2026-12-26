@@ -203,6 +203,10 @@ def init_db(db_path: Path) -> None:
         doc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(documents)").fetchall()}
         if "display_name" not in doc_cols:
             conn.execute("ALTER TABLE documents ADD COLUMN display_name TEXT")
+        if "deleted_at" not in doc_cols:
+            conn.execute("ALTER TABLE documents ADD COLUMN deleted_at TEXT")
+        if "deleted_by" not in doc_cols:
+            conn.execute("ALTER TABLE documents ADD COLUMN deleted_by TEXT")
     finally:
         conn.close()
 
@@ -271,15 +275,27 @@ def get_earlier_documents_for_dup_check(
     *,
     exclude_document_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Return all earlier non-FAILED documents (including rejected ones) for duplicate checks."""
+    """Return active non-FAILED docs plus any soft-deleted doc that was ALREADY executed for payment.
+
+    Ensures deleting and re-uploading a paid invoice can never bypass duplicate detection.
+    """
     if exclude_document_id is None:
         rows = conn.execute(
             """
             SELECT id, sha256, document_type, status, normalized_supplier,
                    invoice_number, normalized_invoice_number, invoice_date_iso,
-                   currency, total
+                   currency, total, executed_at, deleted_at
             FROM documents
             WHERE status != 'FAILED'
+              AND (
+                deleted_at IS NULL
+                OR EXISTS (
+                    SELECT 1 FROM executions e
+                    WHERE e.document_id = documents.id
+                      AND e.action = 'APPROVE_FOR_PAYMENT'
+                      AND e.status = 'SUCCEEDED'
+                )
+              )
             ORDER BY id
             """
         ).fetchall()
@@ -288,14 +304,62 @@ def get_earlier_documents_for_dup_check(
             """
             SELECT id, sha256, document_type, status, normalized_supplier,
                    invoice_number, normalized_invoice_number, invoice_date_iso,
-                   currency, total
+                   currency, total, executed_at, deleted_at
             FROM documents
             WHERE status != 'FAILED' AND id != ?
+              AND (
+                deleted_at IS NULL
+                OR EXISTS (
+                    SELECT 1 FROM executions e
+                    WHERE e.document_id = documents.id
+                      AND e.action = 'APPROVE_FOR_PAYMENT'
+                      AND e.status = 'SUCCEEDED'
+                )
+              )
             ORDER BY id
             """,
             (exclude_document_id,),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def find_executed_payment_duplicate(
+    conn: sqlite3.Connection,
+    *,
+    sha256: str | None,
+    norm_sup: str | None,
+    norm_num: str | None,
+    exclude_doc_id: int,
+) -> int | None:
+    """Return the document ID if an identical file or supplier+invoice number already executed payment."""
+    if sha256:
+        row = conn.execute(
+            """
+            SELECT d.id FROM documents d
+            JOIN executions e ON e.document_id = d.id
+            WHERE d.id != ? AND d.sha256 = ?
+              AND e.action = 'APPROVE_FOR_PAYMENT' AND e.status = 'SUCCEEDED'
+            LIMIT 1
+            """,
+            (exclude_doc_id, sha256),
+        ).fetchone()
+        if row is not None:
+            return int(row["id"])
+    if norm_sup and norm_num:
+        row = conn.execute(
+            """
+            SELECT d.id FROM documents d
+            JOIN executions e ON e.document_id = d.id
+            WHERE d.id != ? AND d.document_type = 'invoice'
+              AND d.normalized_supplier = ? AND d.normalized_invoice_number = ?
+              AND e.action = 'APPROVE_FOR_PAYMENT' AND e.status = 'SUCCEEDED'
+            LIMIT 1
+            """,
+            (exclude_doc_id, norm_sup, norm_num),
+        ).fetchone()
+        if row is not None:
+            return int(row["id"])
+    return None
 
 
 def append_audit(
@@ -341,11 +405,16 @@ def append_audit(
     )
 
 
-def get_document(db_path: Path, doc_id: int) -> dict[str, Any] | None:
-    """Load one document with findings, corrections, approval, and execution; returns None if absent."""
+def get_document(db_path: Path, doc_id: int, *, include_deleted: bool = False) -> dict[str, Any] | None:
+    """Load one document with findings, corrections, approval, and execution; returns None if absent/deleted."""
     conn = connect(db_path)
     try:
-        row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        if include_deleted:
+            row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM documents WHERE id = ? AND deleted_at IS NULL", (doc_id,)
+            ).fetchone()
         if row is None:
             return None
         doc = dict(row)
@@ -371,7 +440,7 @@ def get_document(db_path: Path, doc_id: int) -> dict[str, Any] | None:
 
 
 def list_documents(db_path: Path) -> list[dict[str, Any]]:
-    """Return summary rows for all documents without raw extracted text or full IBANs."""
+    """Return summary rows for all active (non-deleted) documents without raw extracted text or full IBANs."""
     conn = connect(db_path)
     try:
         rows = conn.execute(
@@ -382,6 +451,7 @@ def list_documents(db_path: Path) -> list[dict[str, Any]]:
                    invoice_number, invoice_date_iso, due_date_iso, currency, total, decided_action, decided_by,
                    error_message, created_at
             FROM documents
+            WHERE deleted_at IS NULL
             ORDER BY id
             """
         ).fetchall()

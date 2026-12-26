@@ -64,14 +64,24 @@ from src.approval import (
     add_trusted_supplier,
     approve_document,
     correct_field,
+    decide_document_override,
+    delete_all_documents,
+    delete_document_record,
+    extract_all_editable_values,
+    get_missing_payment_fields,
+    get_payment_hard_blocks,
+    has_existing_payment_instruction,
+    is_payment_verified,
     override_document,
     recheck_document,
     reopen_document,
     resolve_finding,
+    update_document_fields_override,
 )
 from src.checks import mask_iban, mask_ibans_in_text, normalize_iban
 from src.config import PROJECT_ROOT, Settings, redact_secrets
 from src.db import (
+    connect,
     get_audit_log,
     get_document,
     get_trusted_suppliers,
@@ -451,7 +461,18 @@ def create_app(
 
     configured_users = users if users is not None else _load_users_from_env()
     login_failures: dict[tuple[str, str], list[float]] = {}
+    mongo_status_cache: dict[str, Any] = {"ts": 0.0, "status": None}
     upload_dir = Path(tempfile.gettempdir()) / "hopn_ui_uploads"
+
+    def _get_mongo_status(*, force: bool = False) -> dict[str, Any]:
+        """Return cached (60s) safe MongoDB connection status with zero URI/secret leakage."""
+        now = time.monotonic()
+        if not force and mongo_status_cache["status"] is not None and (now - mongo_status_cache["ts"]) < 60.0:
+            return mongo_status_cache["status"]
+        status = MongoRunLogger(cfg).check_status(timeout_ms=1500)
+        mongo_status_cache["ts"] = now
+        mongo_status_cache["status"] = status
+        return status
 
     @app.after_request
     def _security_headers(response: Response) -> Response:
@@ -468,10 +489,12 @@ def create_app(
         "PENDING_APPROVAL": "Ready to Pay",
         "NEEDS_CLARIFICATION": "Needs Review",
         "FLAGGED": "Needs Review",
-        "APPROVED": "Paid",
+        "APPROVED": "Approved",
+        "APPROVED_FOR_PAYMENT": "Approved",
+        "PAID": "Paid",
         "REJECTED": "Rejected",
         "ON_HOLD": "On Hold",
-        "AWAITING_SUPPLIER": "Waiting",
+        "AWAITING_SUPPLIER": "Waiting for Supplier",
         "FAILED": "Needs Review",
     }
     _ACTION_LABELS = {
@@ -518,6 +541,8 @@ def create_app(
         "no_trusted_iban": "No Saved Bank Account",
         "bank_change_announced": "Bank Account Change Request",
         "hidden_text": "Hidden Text Found",
+        "reused_number_diff_amount": "Reused Number (Different Amount)",
+        "instruction_to_reader": "Suspicious Instructions",
         "instruction_phrase": "Suspicious Instructions",
         "arithmetic_mismatch": "Totals Do Not Match",
         "conflicting_totals": "Two Different Totals",
@@ -572,6 +597,73 @@ def create_app(
         if s.startswith("line_item_"):
             return f"Item {s.replace('line_item_', '')} Check"
         return s.replace("_", " ").title()
+
+    _PLAIN_ENGLISH_REPLACEMENTS = (
+        ("Proposed APPROVE_FOR_PAYMENT", "Suggested: Approve to Pay"),
+        ("Proposed FLAG_AS_SUSPICIOUS", "Suggested: Put on Hold"),
+        ("Proposed ASK_SUPPLIER", "Suggested: Message Supplier"),
+        ("Proposed REJECT", "Suggested: Reject"),
+        ("APPROVE_FOR_PAYMENT", "Approve to Pay"),
+        ("FLAG_AS_SUSPICIOUS", "Put on Hold"),
+        ("ASK_SUPPLIER", "Message Supplier"),
+        ("APPROVED_FOR_PAYMENT", "Approved"),
+        ("PENDING_APPROVAL", "Ready to Pay"),
+        ("NEEDS_CLARIFICATION", "Needs Review"),
+        ("AWAITING_SUPPLIER", "Waiting"),
+        ("ON_HOLD", "On Hold"),
+        ("NOT_RUN", "Skipped"),
+        ("FLAGGED", "Needs Review"),
+        ("due_date", "Due Date"),
+        ("invoice_date", "Invoice Date"),
+        ("effective_date", "Effective Date"),
+        ("supplier_name", "Supplier Name"),
+        ("invoice_number", "Invoice Number"),
+        ("payment_reference", "Payment Reference"),
+        ("vat_amount", "VAT Amount"),
+        ("vat_rate", "VAT Rate"),
+        ("line_total", "Line Total"),
+        ("unit_price", "Unit Price"),
+        ("new_iban", "New Bank Account"),
+        ("old_iban", "Old Bank Account"),
+        ("as_of", "Check Date"),
+        ("white_or_near_white", "white or near-white"),
+        ("tiny_font", "tiny text"),
+        ("invisible_render_mode", "invisible text"),
+        ("off_page", "off-page text"),
+        ("hold_list.jsonl", "hold list"),
+        ("iban_mismatch", "different bank account"),
+        ("invalid_iban", "invalid bank account"),
+        ("unknown_supplier", "new supplier"),
+        ("no_trusted_iban", "no saved bank account"),
+        ("bank_change_announced", "bank account change request"),
+        ("confirmed_duplicate", "duplicate invoice"),
+        ("possible_duplicate", "possible duplicate"),
+        ("arithmetic_mismatch", "totals do not match"),
+        ("bad_date_order", "due date before invoice date"),
+        ("future_invoice_date", "future invoice date"),
+        ("credit_note_or_negative", "credit note or negative amount"),
+        ("mixed_currencies", "multiple currencies"),
+        ("non_two_decimal_currency", "special currency format"),
+        ("missing_required_field", "missing information"),
+        ("uncertain_required_field", "unclear required value"),
+        ("unverified_evidence", "could not confirm quote"),
+        ("instruction_to_reader", "suspicious instructions"),
+        ("hidden_text", "hidden text"),
+        ("audit_log", "Activity Log"),
+        ("trusted_suppliers", "trusted supplier list"),
+    )
+
+    @app.template_filter("plain_english")
+    def _plain_english(val: str | None) -> str:
+        """Replace technical enum/snake_case code tokens with clear, plain-English words."""
+        if not val:
+            return ""
+        text = str(val)
+        for token, replacement in _PLAIN_ENGLISH_REPLACEMENTS:
+            text = re.sub(rf"\b{re.escape(token)}\b", replacement, text)
+        text = re.sub(r"payment_doc_(\d+)\.json", r"payment file #\1", text)
+        text = re.sub(r"draft_supplier_doc_(\d+)\.txt", r"supplier message draft #\1", text)
+        return text
 
     @app.template_filter("short_status")
     def _short_status(val: str | None) -> str:
@@ -673,6 +765,7 @@ def create_app(
             "IBAN_CHANGE_REQUESTED": "IBAN Request",
             "IBAN_CHANGE_VERIFIED": "IBAN Updated",
             "IBAN_CHANGE_FAILED": "IBAN Failed",
+            "DOCUMENT_DELETED": "Deleted",
         }
         if not val:
             return "-"
@@ -723,20 +816,64 @@ def create_app(
         overdue_filter = (request.args.get("overdue") or "").strip()
         issue_date_filter = (request.args.get("issue_date") or "").strip()
 
+        needs_review_statuses = {"FLAGGED", "NEEDS_CLARIFICATION", "FAILED"}
+        approved_group_statuses = {"APPROVED", "APPROVED_FOR_PAYMENT"}
+
+        # Compute payment verification once per approved doc so counts and filters match strictly.
+        for d in all_docs:
+            st = d["status"]
+            d["payment_verified"] = False
+            if st in approved_group_statuses:
+                full = get_document(cfg.db_path, d["id"])
+                if full is not None:
+                    d["payment_verified"] = is_payment_verified(full, cfg.outbox_dir)
+
+        # Every document belongs to EXACTLY ONE status tab (plus All).
+        # Suggested actions (e.g. proposed REJECT / FLAG_AS_SUSPICIOUS) stay in Needs Review
+        # until a human explicitly confirms them.
         counts = {
             "total": len(all_docs),
             "PENDING_APPROVAL": sum(1 for d in all_docs if d["status"] == "PENDING_APPROVAL"),
             "FLAGGED": sum(1 for d in all_docs if d["status"] == "FLAGGED"),
             "NEEDS_CLARIFICATION": sum(1 for d in all_docs if d["status"] == "NEEDS_CLARIFICATION"),
-            "OVERDUE": sum(1 for d in all_docs if d.get("overdue")),
-            "APPROVED": sum(1 for d in all_docs if d["status"] == "APPROVED"),
+            "FAILED": sum(1 for d in all_docs if d["status"] == "FAILED"),
+            "NEEDS_REVIEW": sum(1 for d in all_docs if d["status"] in needs_review_statuses),
+            "ON_HOLD": sum(1 for d in all_docs if d["status"] == "ON_HOLD"),
+            "AWAITING_SUPPLIER": sum(1 for d in all_docs if d["status"] == "AWAITING_SUPPLIER"),
+            "APPROVED": sum(
+                1 for d in all_docs if d["status"] in approved_group_statuses and not d["payment_verified"]
+            ),
+            "PAID": sum(
+                1 for d in all_docs if d["status"] in approved_group_statuses and d["payment_verified"]
+            ),
             "REJECTED": sum(1 for d in all_docs if d["status"] == "REJECTED"),
-            "DECIDED": sum(1 for d in all_docs if d["status"] in ("APPROVED", "REJECTED", "ON_HOLD", "AWAITING_SUPPLIER")),
+            "OVERDUE": sum(1 for d in all_docs if d.get("overdue")),
+            "DECIDED": sum(
+                1
+                for d in all_docs
+                if d["status"] in (approved_group_statuses | {"ON_HOLD", "AWAITING_SUPPLIER", "REJECTED"})
+            ),
         }
 
         filtered = []
         for d in all_docs:
-            if status_filter and d["status"] != status_filter:
+            st = d["status"]
+            if status_filter == "NEEDS_REVIEW":
+                if st not in needs_review_statuses:
+                    continue
+            elif status_filter == "APPROVED":
+                if not (st in approved_group_statuses and not d["payment_verified"]):
+                    continue
+            elif status_filter == "PAID":
+                if not (st in approved_group_statuses and d["payment_verified"]):
+                    continue
+            elif status_filter == "ON_HOLD":
+                if st != "ON_HOLD":
+                    continue
+            elif status_filter == "AWAITING_SUPPLIER":
+                if st != "AWAITING_SUPPLIER":
+                    continue
+            elif status_filter and st != status_filter:
                 continue
             if type_filter and (d["document_type"] or "") != type_filter:
                 continue
@@ -747,6 +884,23 @@ def create_app(
             if issue_date_filter and (d.get("invoice_date_iso") or "") != issue_date_filter:
                 continue
             filtered.append(d)
+
+        empty_messages = {
+            "": "No documents yet. Upload a PDF to get started.",
+            "PENDING_APPROVAL": "No documents are ready to pay right now.",
+            "NEEDS_REVIEW": "Nothing needs review right now. Everything looks clear!",
+            "ON_HOLD": "No documents are on hold right now.",
+            "AWAITING_SUPPLIER": "Not waiting on any suppliers right now.",
+            "APPROVED": "No approved documents are waiting for payment verification.",
+            "PAID": "No documents have been verified as paid yet.",
+            "REJECTED": "No rejected documents.",
+        }
+        if overdue_filter == "1" and not status_filter:
+            empty_message = "No overdue documents right now."
+        elif type_filter or supplier_filter or issue_date_filter or overdue_filter == "1":
+            empty_message = "No documents match your current filters."
+        else:
+            empty_message = empty_messages.get(status_filter, "No documents in this view right now.")
 
         suppliers = sorted({d["supplier_name"] for d in all_docs if d["supplier_name"]})
         doc_types = sorted({d["document_type"] for d in all_docs if d["document_type"]})
@@ -766,28 +920,28 @@ def create_app(
             overdue_filter=overdue_filter,
             issue_date_filter=issue_date_filter,
             has_active_filters=has_active_filters,
+            empty_message=empty_message,
+            mongo_status=_get_mongo_status(),
         )
 
     @app.route("/upload", methods=["POST"])
     @_require_approver
     def upload():
-        """Safely ingest exactly ONE uploaded PDF using the existing process_document pipeline."""
-        files = request.files.getlist("pdf_file")
-        if len(files) != 1 or not files[0] or not files[0].filename:
-            flash("Please choose exactly one PDF file to upload.", "error")
-            return redirect(url_for("index"))
+        """Ingest 1 to 10 PDFs safely, run Python checks, log to MongoDB, and wait for human approval.
 
-        upload_file = files[0]
-        if not upload_file.filename.lower().endswith(".pdf"):
-            flash("Upload refused: only .pdf files are accepted.", "error")
+        Never auto-adds unknown suppliers to trusted_suppliers and never auto-executes payments.
+        """
+        files = [f for f in request.files.getlist("pdf_file") if f and f.filename]
+        if not files:
+            flash("Please choose at least one PDF file to upload.", "error")
             return redirect(url_for("index"))
-
-        upload_dir.mkdir(parents=True, exist_ok=True)
-        # Never trust client-supplied filenames or paths; generate a random UUID filename on disk.
-        display_name = _sanitize_display_name(upload_file.filename)
-        safe_name = f"{uuid.uuid4().hex}.pdf"
-        saved_path = upload_dir / safe_name
-        upload_file.save(str(saved_path))
+        if len(files) > 10:
+            flash("Please upload between 1 and 10 PDF files at a time.", "error")
+            return redirect(url_for("index"))
+        for f in files:
+            if not f.filename.lower().endswith(".pdf"):
+                flash("Upload refused: only .pdf files are accepted.", "error")
+                return redirect(url_for("index"))
 
         as_of_raw = (request.form.get("as_of") or "").strip()
         try:
@@ -796,38 +950,80 @@ def create_app(
             flash("Invalid check date format. Please pick a valid date.", "error")
             return redirect(url_for("index"))
 
-        try:
-            extractor = _get_extractor()
-            res = process_document(
-                saved_path,
-                db_path=cfg.db_path,
-                extractor=extractor,
-                as_of=as_of,
-                settings=cfg,
-                mongo_logger=MongoRunLogger(cfg),
-            )
-            set_document_display_name(cfg.db_path, res["document_id"], display_name)
-            if res["status"] == "FAILED":
-                raw_err = mask_ibans_in_text(redact_secrets(str(res.get("error") or ""), cfg))
-                friendly_err = _friendly_error_message(raw_err)
-                flash(f"Could not finish reading {display_name}: {friendly_err}", "error")
-            else:
-                flash(
-                    mask_ibans_in_text(
-                        f"Checked {display_name}. Status: {_short_status(res['status'])}."
-                    ),
-                    "success",
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        mongo = MongoRunLogger(cfg)
+        extractor = _get_extractor()
+
+        summary_counts = {
+            "PENDING_APPROVAL": 0,
+            "FLAGGED": 0,
+            "NEEDS_CLARIFICATION": 0,
+            "FAILED": 0,
+        }
+        last_doc_id: int | None = None
+        errors_seen: list[str] = []
+
+        for upload_file in files:
+            display_name = _sanitize_display_name(upload_file.filename)
+            safe_name = f"{uuid.uuid4().hex}.pdf"
+            saved_path = upload_dir / safe_name
+            upload_file.save(str(saved_path))
+
+            try:
+                res = process_document(
+                    saved_path,
+                    db_path=cfg.db_path,
+                    extractor=extractor,
+                    as_of=as_of,
+                    settings=cfg,
+                    mongo_logger=mongo,
                 )
-            return redirect(url_for("document_detail", doc_id=res["document_id"]))
-        except Exception as exc:
-            err_msg = _safe_error_text(exc, cfg)
-            if "No recording found" in err_msg or "missing recording" in err_msg.lower():
-                err_msg = (
-                    "Offline replay mode has no saved response for this new PDF. "
-                    "Set GEMINI_API_KEY in .env and restart to analyze new PDFs live."
-                )
-            flash(f"Upload processing failed: {err_msg}", "error")
+                doc_id = res["document_id"]
+                last_doc_id = doc_id
+                set_document_display_name(cfg.db_path, doc_id, display_name)
+                st = res["status"]
+                if st in summary_counts:
+                    summary_counts[st] += 1
+                if st == "FAILED":
+                    raw_err = mask_ibans_in_text(redact_secrets(str(res.get("error") or ""), cfg))
+                    errors_seen.append(f"{display_name}: {_friendly_error_message(raw_err)}")
+            except Exception as exc:
+                err_msg = _safe_error_text(exc, cfg)
+                if "No recording found" in err_msg or "missing recording" in err_msg.lower():
+                    err_msg = (
+                        "Offline replay mode has no saved response for this new PDF. "
+                        "Set GEMINI_API_KEY in .env and restart to analyze new PDFs live."
+                    )
+                errors_seen.append(f"{display_name}: {err_msg}")
+                summary_counts["FAILED"] += 1
+
+        mongo_status_cache["ts"] = 0.0
+
+        parts: list[str] = []
+        if summary_counts["PENDING_APPROVAL"]:
+            parts.append(f"{summary_counts['PENDING_APPROVAL']} Ready to Pay")
+        if summary_counts["FLAGGED"]:
+            parts.append(f"{summary_counts['FLAGGED']} Needs Review")
+        if summary_counts["NEEDS_CLARIFICATION"]:
+            parts.append(f"{summary_counts['NEEDS_CLARIFICATION']} Waiting for Supplier")
+        if summary_counts["FAILED"]:
+            parts.append(f"{summary_counts['FAILED']} Failed")
+
+        if errors_seen and not any(v for k, v in summary_counts.items() if k != "FAILED"):
+            flash("Upload processing failed: " + " | ".join(errors_seen), "error")
             return redirect(url_for("index"))
+
+        summary_msg = (
+            f"Checked {len(files)} PDF(s): " + (", ".join(parts) if parts else "Done")
+            + ". Nothing was executed — review and approve each document manually."
+        )
+        if errors_seen:
+            summary_msg += " Issues: " + " | ".join(errors_seen)
+        flash(mask_ibans_in_text(summary_msg), "error" if errors_seen else "success")
+
+        if len(files) == 1 and last_doc_id is not None:
+            return redirect(url_for("document_detail", doc_id=last_doc_id))
+        return redirect(url_for("index"))
 
     @app.route("/documents/<int:doc_id>")
     @_require_login
@@ -934,6 +1130,29 @@ def create_app(
             f.get("code") == "unknown_supplier" and not f.get("resolved")
             for f in masked_findings
         )
+
+        # Full editable values for the always-available Edit form (IBAN kept blank/masked so raw IBAN never leaks!).
+        raw_vals = extract_all_editable_values(doc)
+        all_field_values = {
+            k: ("" if "iban" in k.lower() else mask_ibans_in_text(str(v or "")))
+            for k, v in raw_vals.items()
+        }
+        failed_checks = [c for c in masked_checks if c.get("status") == "FAILED"]
+        skipped_checks = [c for c in masked_checks if c.get("status") == "NOT_RUN"]
+        missing_payment_fields = get_missing_payment_fields(doc)
+        payment_hard_blocks = get_payment_hard_blocks(cfg.db_path, doc_id)
+        payment_verified = is_payment_verified(doc, cfg.outbox_dir)
+        _conn = connect(cfg.db_path)
+        try:
+            payment_file_exists = has_existing_payment_instruction(_conn, doc_id, cfg.outbox_dir)
+        finally:
+            _conn.close()
+        has_check_warnings = bool(
+            failed_checks
+            or skipped_checks
+            or doc.get("status") != "PENDING_APPROVAL"
+            or doc.get("decided_action") is not None
+        )
         return render_template(
             "detail.html",
             doc=doc,
@@ -944,6 +1163,14 @@ def create_app(
             corrections=masked_corrections,
             override_options=override_options,
             editable_fields=editable_fields,
+            all_field_values=all_field_values,
+            failed_checks=failed_checks,
+            skipped_checks=skipped_checks,
+            missing_payment_fields=missing_payment_fields,
+            payment_hard_blocks=payment_hard_blocks,
+            payment_verified=payment_verified,
+            payment_file_exists=payment_file_exists,
+            has_check_warnings=has_check_warnings,
             selected_field=selected_field,
             preview_page=preview_page,
             has_iban_change_flow=has_iban_change_flow,
@@ -1123,6 +1350,111 @@ def create_app(
         except ApprovalError as exc:
             flash(_safe_error_text(exc, cfg), "error")
         return redirect(url_for("document_detail", doc_id=doc_id))
+
+    @app.route("/documents/<int:doc_id>/edit-all", methods=["POST"])
+    @_require_approver
+    def action_edit_all(doc_id: int):
+        """Allow an approver to edit any field on any document (any status) and rerun all checks."""
+        field_keys = (
+            "supplier_name", "invoice_number", "invoice_date", "due_date",
+            "currency", "subtotal", "discount", "charges", "vat_amount",
+            "total", "iban", "payment_reference",
+            "new_iban", "old_iban", "effective_date",
+        )
+        fields = {k: (request.form.get(k) or "").strip() for k in field_keys if k in request.form}
+        reason = (request.form.get("reason") or "").strip()
+        confirm_replace = request.form.get("confirm_replace_payment") == "1"
+        try:
+            res = update_document_fields_override(
+                cfg.db_path,
+                doc_id,
+                fields=fields,
+                user=session["user"],
+                reason=reason,
+                outbox_dir=cfg.outbox_dir,
+                hold_dir=cfg.hold_dir,
+                confirm_replace_payment=confirm_replace,
+            )
+            labels = ", ".join(_friendly_field(k) for k in res["changed_fields"])
+            msg = f"Saved edits ({labels}) and ran all checks. Status is now {_short_status(res['new_status'])}."
+            if res.get("archived_output_path"):
+                msg += " Previous payment instruction archived to prevent double payment."
+            flash(mask_ibans_in_text(msg), "success")
+        except ApprovalError as exc:
+            flash(_safe_error_text(exc, cfg), "error")
+        return redirect(url_for("document_detail", doc_id=doc_id))
+
+    @app.route("/documents/<int:doc_id>/decide", methods=["POST"])
+    @_require_approver
+    def action_decide(doc_id: int):
+        """Record an approver decision enforcing hard payment blocks and second confirmation server-side."""
+        action = (request.form.get("action") or "").strip()
+        reason = (request.form.get("reason") or "").strip()
+        confirm_replace = request.form.get("confirm_replace_payment") == "1"
+        confirm_override = request.form.get("confirm_override") == "1"
+        try:
+            res = decide_document_override(
+                cfg.db_path,
+                doc_id,
+                action=action,
+                user=session["user"],
+                reason=reason,
+                outbox_dir=cfg.outbox_dir,
+                hold_dir=cfg.hold_dir,
+                confirm_replace_payment=confirm_replace,
+                confirm_override=confirm_override,
+            )
+            if res["action"] == "APPROVE_FOR_PAYMENT":
+                if res["payment_instruction_created"]:
+                    msg = "Approved — mock payment instruction created (Paid)."
+                else:
+                    msg = "Approved (no payment instruction verified yet)."
+            else:
+                msg = f"Saved decision: {_short_action(res['action'])}. Status is now {_short_status(res['new_status'])}."
+            if res.get("archived_output_path"):
+                msg += " Previous payment instruction archived to prevent double payment."
+            flash(mask_ibans_in_text(msg), "success")
+        except (ApprovalError, ExecutionRefusedError, ExecutionFailedError) as exc:
+            flash(_safe_error_text(exc, cfg), "error")
+        return redirect(url_for("document_detail", doc_id=doc_id))
+
+    @app.route("/documents/<int:doc_id>/delete", methods=["POST"])
+    @_require_approver
+    def action_delete_document(doc_id: int):
+        """Soft-delete one document from the dashboard while keeping Activity Log intact."""
+        try:
+            res = delete_document_record(
+                cfg.db_path,
+                doc_id,
+                user=session["user"],
+                outbox_dir=cfg.outbox_dir,
+                hold_dir=cfg.hold_dir,
+            )
+            extra = " Previous payment file archived." if res.get("archived_output_path") else ""
+            flash(f"Deleted document #{doc_id}.{extra}", "success")
+        except ApprovalError as exc:
+            flash(_safe_error_text(exc, cfg), "error")
+        return redirect(url_for("index"))
+
+    @app.route("/documents/delete-all", methods=["POST"])
+    @_require_approver
+    def action_delete_all():
+        """Soft-delete all active documents after explicit confirmation checkbox."""
+        if request.form.get("confirm_delete_all") != "1":
+            flash("Please check the confirmation box before deleting all documents.", "error")
+            return redirect(url_for("index"))
+        try:
+            res = delete_all_documents(
+                cfg.db_path,
+                user=session["user"],
+                outbox_dir=cfg.outbox_dir,
+                hold_dir=cfg.hold_dir,
+            )
+            extra = f" Archived {res['archived_count']} payment file(s)." if res["archived_count"] else ""
+            flash(f"Deleted {res['deleted_count']} document(s) from the dashboard.{extra}", "success")
+        except ApprovalError as exc:
+            flash(_safe_error_text(exc, cfg), "error")
+        return redirect(url_for("index"))
 
     @app.route("/documents/<int:doc_id>/reopen", methods=["POST"])
     @_require_approver
@@ -1363,12 +1695,12 @@ def create_app(
             amt = _parse_money(d.get("total"))
             if d.get("document_type") == "invoice":
                 bucket["spend_total"] += amt
-            if st == "APPROVED":
+            if st in ("APPROVED", "APPROVED_FOR_PAYMENT"):
                 bucket["approved_count"] += 1
                 bucket["approved_spend"] += amt
             elif st == "PENDING_APPROVAL":
                 bucket["pending_count"] += 1
-            elif st == "FLAGGED":
+            elif st in ("FLAGGED", "NEEDS_CLARIFICATION", "FAILED"):
                 bucket["flagged_count"] += 1
             elif st == "REJECTED":
                 bucket["rejected_count"] += 1
@@ -1383,23 +1715,23 @@ def create_app(
             r["spend_str"] = f"{r['spend_total']:.2f}"
             r["approved_spend_str"] = f"{r['approved_spend']:.2f}"
 
-        # Status breakdown + exact SVG donut segments (r=42 -> circumference ~263.89)
-        status_order = [
-            ("PENDING_APPROVAL", "Pending", "tone-orange", "#ea580c"),
-            ("APPROVED", "Approved / Paid", "tone-blue", "#2563eb"),
-            ("FLAGGED", "Flagged", "tone-red", "#dc2626"),
-            ("NEEDS_CLARIFICATION", "Needs Info", "tone-amber", "#d97706"),
-            ("REJECTED", "Rejected", "tone-slate", "#64748b"),
+        # Status breakdown + exact SVG donut segments (r=42 -> circumference ~263.89; covers 100% of statuses)
+        status_groups = [
+            (("PENDING_APPROVAL",), "Ready to Pay", "tone-orange", "#ea580c"),
+            (("APPROVED", "APPROVED_FOR_PAYMENT"), "Approved / Paid", "tone-blue", "#2563eb"),
+            (("FLAGGED", "NEEDS_CLARIFICATION", "FAILED"), "Needs Review", "tone-red", "#dc2626"),
+            (("ON_HOLD", "AWAITING_SUPPLIER"), "On Hold", "tone-amber", "#d97706"),
+            (("REJECTED",), "Rejected", "tone-slate", "#64748b"),
         ]
         total_active = len(active_docs)
         circumference = 263.89
         offset_acc = 0.0
         status_bars = []
         donut_segments = []
-        for code, lbl, tone, color in status_order:
-            cnt = sum(1 for d in active_docs if d.get("status") == code)
+        for codes, lbl, tone, color in status_groups:
+            cnt = sum(1 for d in active_docs if (d.get("status") or "") in codes)
             pct = round((cnt / total_active) * 100) if total_active else 0
-            status_bars.append({"code": code, "label": lbl, "count": cnt, "pct": pct, "tone": tone, "color": color})
+            status_bars.append({"code": codes[0], "label": lbl, "count": cnt, "pct": pct, "tone": tone, "color": color})
             if cnt > 0 and total_active > 0:
                 seg_len = (cnt / total_active) * circumference
                 donut_segments.append({
@@ -1435,11 +1767,11 @@ def create_app(
             s["spend_str"] = f"{s['spend']:.2f}"
 
         total_spend = sum((_parse_money(d.get("total")) for d in active_docs if d.get("document_type") == "invoice"), Decimal("0.00"))
-        approved_spend = sum((_parse_money(d.get("total")) for d in active_docs if d.get("status") == "APPROVED"), Decimal("0.00"))
+        approved_spend = sum((_parse_money(d.get("total")) for d in active_docs if d.get("status") in ("APPROVED", "APPROVED_FOR_PAYMENT")), Decimal("0.00"))
         pending_spend = sum((_parse_money(d.get("total")) for d in active_docs if d.get("status") == "PENDING_APPROVAL"), Decimal("0.00"))
-        ready_count = sum(1 for d in active_docs if d.get("status") in ("PENDING_APPROVAL", "APPROVED"))
+        ready_count = sum(1 for d in active_docs if d.get("status") in ("PENDING_APPROVAL", "APPROVED", "APPROVED_FOR_PAYMENT"))
         ready_pct = round((ready_count / total_active) * 100) if total_active else 0
-        attention_count = sum(1 for d in active_docs if d.get("status") in ("FLAGGED", "NEEDS_CLARIFICATION") or d.get("overdue"))
+        attention_count = sum(1 for d in active_docs if d.get("status") in ("FLAGGED", "NEEDS_CLARIFICATION", "FAILED", "ON_HOLD", "AWAITING_SUPPLIER") or d.get("overdue"))
         currency_label = next(iter(currencies)) if len(currencies) == 1 else ("Mixed" if currencies else "")
 
         return {
@@ -1469,7 +1801,7 @@ def create_app(
         """Render the read-only local monthly BI report (pure SVG/CSS, no external Power BI/CDN)."""
         selected_month = (request.args.get("month") or "").strip()
         report = _build_monthly_report(selected_month)
-        return render_template("reports.html", report=report)
+        return render_template("reports.html", report=report, mongo_status=_get_mongo_status())
 
     @app.route("/reports/export.csv")
     @_require_login
@@ -1528,6 +1860,23 @@ def create_app(
             is_pending_or_issue = new_st in ("PENDING_APPROVAL", "FLAGGED", "NEEDS_CLARIFICATION") or bool(
                 doc_info and doc_info.get("overdue")
             )
+            parsed_details: dict[str, Any] = {}
+            if e.get("details_json"):
+                try:
+                    raw_d = json.loads(e["details_json"])
+                    if isinstance(raw_d, dict):
+                        parsed_details = raw_d
+                except ValueError:
+                    parsed_details = {}
+            change_lines: list[str] = []
+            for ck, cpair in (parsed_details.get("changes") or {}).items():
+                if isinstance(cpair, dict):
+                    old_v = mask_iban(str(cpair.get("old") or "")) if "iban" in ck.lower() else mask_ibans_in_text(str(cpair.get("old") or ""))
+                    new_v = mask_iban(str(cpair.get("new") or "")) if "iban" in ck.lower() else mask_ibans_in_text(str(cpair.get("new") or ""))
+                    change_lines.append(f"{_friendly_field(ck)}: {old_v or '(empty)'} -> {new_v or '(empty)'}")
+            failed_list = [_friendly_code(x) for x in (parsed_details.get("failed_checks") or [])]
+            skipped_list = [_friendly_code(x) for x in (parsed_details.get("skipped_checks") or [])]
+            missing_pay = [str(x) for x in (parsed_details.get("missing_payment_fields") or [])]
             all_entries.append(
                 {
                     **e,
@@ -1546,6 +1895,10 @@ def create_app(
                     "reason": mask_ibans_in_text(str(e["reason"] or "")),
                     "override_reason": mask_ibans_in_text(str(e["override_reason"] or "")),
                     "execution_result": mask_ibans_in_text(str(e["execution_result"] or "")),
+                    "change_lines": change_lines,
+                    "failed_checks_labels": failed_list,
+                    "skipped_checks_labels": skipped_list,
+                    "missing_payment_fields": missing_pay,
                 }
             )
 

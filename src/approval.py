@@ -7,11 +7,15 @@ and duplicates before recording approval. A decided document is final.
 from __future__ import annotations
 
 import json
+import re
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from src.checks import (
+    mask_iban,
+    mask_ibans_in_text,
     normalize_iban,
     normalize_invoice_number,
     normalize_supplier_name,
@@ -23,13 +27,18 @@ from src.checks import (
 from src.db import (
     append_audit,
     connect,
+    find_executed_payment_duplicate,
     get_earlier_documents_for_dup_check,
     utc_now_iso,
 )
 from src.executor import execute_approved_action
 from src.pdf_reader import DocumentReadResult, TextSpan
 from src.proposer import propose_action
-from src.schemas import VerifiedExtractionResult
+from src.schemas import (
+    VerifiedBankChangeFields,
+    VerifiedExtractionResult,
+    VerifiedInvoiceFields,
+)
 
 ALLOWED_ACTIONS = {
     "APPROVE_FOR_PAYMENT",
@@ -72,11 +81,24 @@ def _assert_not_blank(value: str, label: str) -> str:
 
 
 def _recheck_confirmed_duplicate_in_tx(conn, doc) -> int | None:
-    """Re-verify inside transaction that no earlier document duplicates this one."""
+    """Re-verify inside transaction that no earlier active (or executed) document duplicates this one."""
     doc_id = doc["id"]
     sha = doc["sha256"]
     dup_fp = conn.execute(
-        "SELECT id FROM documents WHERE id < ? AND status != 'FAILED' AND sha256 = ? LIMIT 1",
+        """
+        SELECT id FROM documents
+        WHERE id < ? AND status != 'FAILED' AND sha256 = ?
+          AND (
+            deleted_at IS NULL
+            OR EXISTS (
+                SELECT 1 FROM executions e
+                WHERE e.document_id = documents.id
+                  AND e.action = 'APPROVE_FOR_PAYMENT'
+                  AND e.status = 'SUCCEEDED'
+            )
+          )
+        LIMIT 1
+        """,
         (doc_id, sha),
     ).fetchone()
     if dup_fp is not None:
@@ -88,6 +110,15 @@ def _recheck_confirmed_duplicate_in_tx(conn, doc) -> int | None:
             SELECT id FROM documents
             WHERE id < ? AND status != 'FAILED' AND document_type = 'invoice'
               AND normalized_supplier = ? AND normalized_invoice_number = ?
+              AND (
+                deleted_at IS NULL
+                OR EXISTS (
+                    SELECT 1 FROM executions e
+                    WHERE e.document_id = documents.id
+                      AND e.action = 'APPROVE_FOR_PAYMENT'
+                      AND e.status = 'SUCCEEDED'
+                )
+              )
             LIMIT 1
             """,
             (doc_id, doc["normalized_supplier"], doc["normalized_invoice_number"]),
@@ -840,6 +871,772 @@ def reopen_document(
             "new_status": proposal.status,
             "new_proposed_action": proposal.proposed_action,
             "archived_output_path": archived_path_str,
+        }
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+EDITABLE_INVOICE_FIELD_KEYS = (
+    "supplier_name",
+    "invoice_number",
+    "invoice_date",
+    "due_date",
+    "currency",
+    "subtotal",
+    "discount",
+    "charges",
+    "vat_amount",
+    "total",
+    "iban",
+    "payment_reference",
+)
+
+EDITABLE_LETTER_FIELD_KEYS = (
+    "supplier_name",
+    "new_iban",
+    "old_iban",
+    "effective_date",
+)
+
+
+def _row_get(doc: Any, key: str, default: Any = None) -> Any:
+    """Safely read a column from either a dict or sqlite3.Row."""
+    if isinstance(doc, dict):
+        return doc.get(key, default)
+    try:
+        return doc[key]
+    except (KeyError, IndexError):
+        return default
+
+
+def _mask_audit_field_map(values: dict[str, Any]) -> dict[str, str]:
+    """Mask IBAN values and IBAN-shaped strings before storing in audit_log details."""
+    out: dict[str, str] = {}
+    for k, v in values.items():
+        if v is None or str(v).strip() == "":
+            out[k] = ""
+        elif "iban" in k.lower():
+            out[k] = mask_iban(str(v))
+        else:
+            out[k] = mask_ibans_in_text(str(v))
+    return out
+
+
+def extract_all_editable_values(doc: Any) -> dict[str, str]:
+    """Return raw editable field values for any document (including blank/FAILED docs)."""
+    raw_ext = _row_get(doc, "verified_extraction_json")
+    ext = json.loads(raw_ext) if raw_ext else {}
+    doc_type = ext.get("document_type") or _row_get(doc, "document_type") or "invoice"
+    values: dict[str, str] = {k: "" for k in EDITABLE_INVOICE_FIELD_KEYS}
+    if doc_type == "supplier_letter":
+        for k in EDITABLE_LETTER_FIELD_KEYS:
+            values[k] = ""
+        sec = ext.get("bank_change_letter") or {}
+        for k in EDITABLE_LETTER_FIELD_KEYS:
+            fld = sec.get(k)
+            if isinstance(fld, dict) and fld.get("value") is not None:
+                values[k] = str(fld["value"])
+        if not values.get("supplier_name") and _row_get(doc, "supplier_name"):
+            values["supplier_name"] = str(_row_get(doc, "supplier_name"))
+    else:
+        sec = ext.get("invoice") or {}
+        for k in EDITABLE_INVOICE_FIELD_KEYS:
+            fld = sec.get(k)
+            if isinstance(fld, dict) and fld.get("value") is not None:
+                values[k] = str(fld["value"])
+        if not values["supplier_name"] and _row_get(doc, "supplier_name"):
+            values["supplier_name"] = str(_row_get(doc, "supplier_name"))
+        if not values["invoice_number"] and _row_get(doc, "invoice_number"):
+            values["invoice_number"] = str(_row_get(doc, "invoice_number"))
+        if not values["invoice_date"] and _row_get(doc, "invoice_date_iso"):
+            values["invoice_date"] = str(_row_get(doc, "invoice_date_iso"))
+        if not values["due_date"] and _row_get(doc, "due_date_iso"):
+            values["due_date"] = str(_row_get(doc, "due_date_iso"))
+        if not values["currency"] and _row_get(doc, "currency"):
+            values["currency"] = str(_row_get(doc, "currency"))
+        if not values["total"] and _row_get(doc, "total"):
+            values["total"] = str(_row_get(doc, "total"))
+    return values
+
+
+def get_missing_payment_fields(doc: Any) -> list[str]:
+    """Return missing required payment instruction fields (Supplier, Amount, Currency, IBAN)."""
+    vals = extract_all_editable_values(doc)
+    missing: list[str] = []
+    if not (vals.get("supplier_name") or _row_get(doc, "supplier_name") or "").strip():
+        missing.append("Supplier")
+    if not (vals.get("total") or _row_get(doc, "total") or "").strip():
+        missing.append("Amount")
+    if not (vals.get("currency") or _row_get(doc, "currency") or "").strip():
+        missing.append("Currency")
+    iban_val = (vals.get("iban") or "").strip()
+    iban_masked = (_row_get(doc, "extracted_iban_masked") or "").strip()
+    if not iban_val and not iban_masked:
+        missing.append("IBAN")
+    return missing
+
+
+def is_payment_verified(doc: Any, outbox_dir: Path | None = None) -> bool:
+    """Return True ONLY when mock payment execution SUCCEEDED and its output file exists (non-empty)."""
+    if (_row_get(doc, "status") or "") not in ("APPROVED", "APPROVED_FOR_PAYMENT"):
+        return False
+    exec_row = _row_get(doc, "execution")
+    if not isinstance(exec_row, dict):
+        return False
+    if exec_row.get("action") != "APPROVE_FOR_PAYMENT" or exec_row.get("status") != "SUCCEEDED":
+        return False
+    out_path_raw = exec_row.get("output_path")
+    if not out_path_raw:
+        return False
+    out_path = Path(out_path_raw)
+    if outbox_dir is not None:
+        try:
+            out_path.resolve().relative_to(outbox_dir.resolve())
+        except ValueError:
+            return False
+    return out_path.exists() and out_path.stat().st_size > 0
+
+
+def get_payment_hard_blocks(db_path: Path, doc_id: int) -> list[str]:
+    """Return server-side hard-block reasons that forbid paying this document even with override."""
+    blocks: list[str] = []
+    conn = connect(db_path)
+    try:
+        doc = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        if doc is None:
+            return ["Document not found."]
+        if doc["document_type"] == "supplier_letter":
+            blocks.append("A bank-change letter can never be approved for payment.")
+        missing = get_missing_payment_fields(doc)
+        if missing:
+            blocks.append(f"Missing required payment field(s): {', '.join(missing)}.")
+
+        if doc["document_type"] == "invoice":
+            total_dec = parse_decimal(doc["total"])
+            if total_dec is not None and total_dec <= Decimal("0"):
+                blocks.append("Zero or negative invoice total cannot be paid.")
+            if re.search(r"\bcredit\s+note\b", doc["visible_text"] or "", re.IGNORECASE):
+                blocks.append("Credit note documents can never be paid.")
+
+        paid_dup = find_executed_payment_duplicate(
+            conn,
+            sha256=doc["sha256"],
+            norm_sup=doc["normalized_supplier"],
+            norm_num=doc["normalized_invoice_number"],
+            exclude_doc_id=doc_id,
+        )
+        if paid_dup is not None:
+            blocks.append(f"Already executed for payment on document #{paid_dup} (cannot pay twice).")
+
+        finding_codes = {
+            r["code"]
+            for r in conn.execute(
+                "SELECT code FROM findings WHERE document_id = ? AND resolved = 0", (doc_id,)
+            ).fetchall()
+        }
+        if "confirmed_duplicate" in finding_codes:
+            blocks.append("Confirmed duplicate invoice cannot be paid.")
+        if "credit_note_or_negative" in finding_codes and not any("Credit note" in b or "Zero or negative" in b for b in blocks):
+            blocks.append("Credit note or negative invoice cannot be paid.")
+        if "unknown_supplier" in finding_codes or "no_trusted_iban" in finding_codes:
+            blocks.append("Supplier / IBAN must first be verified and added through a trusted contact.")
+        if "iban_mismatch" in finding_codes or "invalid_iban" in finding_codes:
+            blocks.append("Changed or invalid IBAN must first be verified via trusted-contact two-step check.")
+
+        # Re-check live IBAN against trusted_suppliers even if findings were stale
+        if doc["document_type"] == "invoice" and not ("unknown_supplier" in finding_codes):
+            vals = extract_all_editable_values(doc)
+            ext_iban = normalize_iban(vals.get("iban"))
+            if ext_iban:
+                ok_iban, _ = validate_iban_stdnum(ext_iban)
+                if not ok_iban and not any("invalid IBAN" in b for b in blocks):
+                    blocks.append("Invoice IBAN failed ISO 13616 check-digit validation.")
+                if doc["matched_supplier_id"] is not None:
+                    sup = conn.execute(
+                        "SELECT trusted_iban FROM trusted_suppliers WHERE id = ?",
+                        (doc["matched_supplier_id"],),
+                    ).fetchone()
+                    trusted_iban = normalize_iban(sup["trusted_iban"]) if sup else ""
+                    if not trusted_iban or ext_iban != trusted_iban:
+                        if not any("Changed or invalid IBAN" in b for b in blocks):
+                            blocks.append("Invoice IBAN does not match the current trusted supplier IBAN.")
+                elif not any("trusted contact" in b for b in blocks):
+                    blocks.append("Supplier must be verified in the trusted supplier directory before paying.")
+    finally:
+        conn.close()
+    return blocks
+
+
+def _payment_file_path(outbox_dir: Path, doc_id: int) -> Path:
+    """Return the canonical mock payment instruction path for a document."""
+    return outbox_dir / f"payment_doc_{doc_id}.json"
+
+
+def has_existing_payment_instruction(conn: Any, doc_id: int, outbox_dir: Path) -> bool:
+    """Return True if an active mock payment instruction file exists on disk for this document."""
+    if _payment_file_path(outbox_dir, doc_id).exists():
+        return True
+    prev_exec = conn.execute(
+        "SELECT action, status, output_path FROM executions WHERE document_id = ?", (doc_id,)
+    ).fetchone()
+    if prev_exec and prev_exec["action"] == "APPROVE_FOR_PAYMENT" and prev_exec["status"] == "SUCCEEDED":
+        if prev_exec["output_path"] and Path(prev_exec["output_path"]).exists():
+            return True
+    return False
+
+
+def _archive_existing_output_file(conn: Any, doc_id: int, outbox_dir: Path, hold_dir: Path) -> str | None:
+    """Archive any active local payment/draft/hold output file into <dir>/superseded/ (never silently deletes)."""
+    allowed_roots = (outbox_dir.resolve(), hold_dir.resolve())
+    candidates: list[Path] = []
+    prev_exec = conn.execute("SELECT output_path FROM executions WHERE document_id = ?", (doc_id,)).fetchone()
+    if prev_exec and prev_exec["output_path"]:
+        candidates.append(Path(prev_exec["output_path"]).resolve())
+    canonical_pay = _payment_file_path(outbox_dir, doc_id).resolve()
+    if canonical_pay not in candidates:
+        candidates.append(canonical_pay)
+
+    archived_path_str: str | None = None
+    for old_file in candidates:
+        if old_file.exists() and any(old_file.is_relative_to(root) for root in allowed_roots):
+            superseded_dir = old_file.parent / "superseded"
+            superseded_dir.mkdir(parents=True, exist_ok=True)
+            stamp = utc_now_iso().replace(":", "").replace("+", "_").replace(".", "")
+            target = superseded_dir / f"{old_file.stem}_{stamp}{old_file.suffix}"
+            old_file.replace(target)
+            archived_path_str = str(target)
+    return archived_path_str
+
+
+def _extract_check_status_lists(checks_json_raw: str | None) -> tuple[list[str], list[str]]:
+    """Return (failed_check_names, skipped_check_names) from stored checks_json."""
+    if not checks_json_raw:
+        return [], []
+    data = json.loads(checks_json_raw)
+    failed = [str(c["name"]) for c in data.get("checks", []) if c.get("status") == "FAILED"]
+    skipped = [str(c["name"]) for c in data.get("checks", []) if c.get("status") == "NOT_RUN"]
+    return failed, skipped
+
+
+def update_document_fields_override(
+    db_path: Path,
+    doc_id: int,
+    *,
+    fields: dict[str, str],
+    user: str,
+    reason: str,
+    outbox_dir: Path,
+    hold_dir: Path,
+    confirm_replace_payment: bool = False,
+    as_of: date | None = None,
+) -> dict[str, Any]:
+    """Allow an approver to edit ANY field on ANY document (any status, including blank/FAILED/APPROVED).
+
+    Reruns all Python checks after saving, archives any existing payment instruction only after explicit
+    confirmation (preventing double payment), and records old/new values (IBAN-masked), reason, user,
+    timestamp, and failed/skipped checks in the append-only Activity Log.
+    """
+    editor = _assert_not_blank(user, "Approver name")
+    clean_reason = _assert_not_blank(reason, "Edit reason")
+
+    conn = connect(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        doc = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        if doc is None:
+            raise ApprovalError(f"Document #{doc_id} not found.")
+
+        pay_exists = has_existing_payment_instruction(conn, doc_id, outbox_dir)
+        if pay_exists and not confirm_replace_payment:
+            raise ApprovalError(
+                "A payment instruction already exists for this document. "
+                "Please confirm replacing it so this invoice is not paid twice."
+            )
+
+        raw_ext = doc["verified_extraction_json"]
+        if raw_ext:
+            extraction = VerifiedExtractionResult.model_validate_json(raw_ext)
+        else:
+            extraction = VerifiedExtractionResult(
+                document_type="invoice",
+                invoice=VerifiedInvoiceFields(),
+            )
+
+        if extraction.document_type == "supplier_letter":
+            if extraction.bank_change_letter is None:
+                extraction.bank_change_letter = VerifiedBankChangeFields()
+            container: Any = extraction.bank_change_letter
+            allowed_keys = EDITABLE_LETTER_FIELD_KEYS
+        else:
+            if extraction.document_type != "invoice" or extraction.invoice is None:
+                extraction.document_type = "invoice"
+                extraction.invoice = VerifiedInvoiceFields()
+            container = extraction.invoice
+            allowed_keys = EDITABLE_INVOICE_FIELD_KEYS
+
+        old_values_raw = extract_all_editable_values(doc)
+        changes_raw: dict[str, dict[str, str]] = {}
+        now = utc_now_iso()
+
+        for key in allowed_keys:
+            if key not in fields:
+                continue
+            raw_new = (fields.get(key) or "").strip()
+            # Blank IBAN input keeps the existing IBAN unchanged (so masked UI never wipes it accidentally).
+            if "iban" in key.lower() and raw_new == "":
+                continue
+            fld = getattr(container, key)
+            old_val = fld.value if fld.value is not None else ""
+            new_val = raw_new if raw_new != "" else None
+            if (old_val or "") == (new_val or ""):
+                continue
+            fld.value = new_val
+            fld.verified = bool(new_val)
+            fld.uncertain = False
+            fld.verification_note = f"Human-edited by {editor} (not PDF-quote verified): {clean_reason}"
+            changes_raw[key] = {"old": old_val or "", "new": new_val or ""}
+            conn.execute(
+                """
+                INSERT INTO corrections (document_id, field_path, original_value, corrected_value, corrected_by, corrected_at, reason)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (doc_id, key, old_val or None, new_val, editor, now, clean_reason),
+            )
+
+        if not changes_raw:
+            raise ApprovalError("No field values were changed.")
+
+        archived_path_str: str | None = None
+        previous_decision_snapshot: dict[str, Any] | None = None
+        if doc["decided_action"] is not None or pay_exists or doc["status"] in ("APPROVED", "APPROVED_FOR_PAYMENT"):
+            if pay_exists:
+                archived_path_str = _archive_existing_output_file(conn, doc_id, outbox_dir, hold_dir)
+            previous_decision_snapshot = {
+                "previous_status": doc["status"],
+                "previous_action": doc["decided_action"],
+                "previous_decided_by": doc["decided_by"],
+                "previous_decided_at": doc["decided_at"],
+                "archived_output_path": archived_path_str,
+            }
+            conn.execute("DELETE FROM executions WHERE document_id = ?", (doc_id,))
+            conn.execute("DELETE FROM approvals WHERE document_id = ?", (doc_id,))
+
+        trusted = [dict(r) for r in conn.execute("SELECT * FROM trusted_suppliers ORDER BY id").fetchall()]
+        earlier = get_earlier_documents_for_dup_check(conn, exclude_document_id=doc_id)
+        raw_hidden = json.loads(doc["hidden_spans_json"] or "[]")
+        hidden_spans = [
+            TextSpan(
+                text=h["text"],
+                page=h["page"],
+                bbox=h.get("bbox", [0.0, 0.0, 0.0, 0.0]),
+                hidden_reasons=tuple(h.get("reasons", ())),
+            )
+            for h in raw_hidden
+        ]
+        doc_read = DocumentReadResult(
+            pages=[],
+            visible_text_for_model=doc["visible_text"] or "",
+            hidden_spans=hidden_spans,
+            has_hidden_text=bool(hidden_spans),
+        )
+        effective_as_of = as_of or date.fromisoformat(doc["as_of_date"])
+        summary = run_all_checks(
+            sha256=doc["sha256"],
+            extraction=extraction,
+            doc_read=doc_read,
+            trusted_suppliers=trusted,
+            earlier_documents=earlier,
+            as_of=effective_as_of,
+        )
+        proposal = propose_action(extraction, summary)
+        summary_dict = summary.to_dict()
+        failed_checks = [c["name"] for c in summary_dict["checks"] if c["status"] == "FAILED"]
+        skipped_checks = [c["name"] for c in summary_dict["checks"] if c["status"] == "NOT_RUN"]
+
+        inv = extraction.invoice
+        letter = extraction.bank_change_letter
+        sup_val = inv.supplier_name.value if inv else (letter.supplier_name.value if letter else None)
+        inv_date_parsed = parse_date_strict(inv.invoice_date.value) if (inv and inv.invoice_date.value) else None
+        due_date_parsed = parse_date_strict(inv.due_date.value) if (inv and inv.due_date.value) else None
+        total_parsed = parse_decimal(inv.total.value) if (inv and inv.total.value) else None
+
+        conn.execute(
+            """
+            UPDATE documents
+            SET document_type = ?, status = ?, proposed_action = ?, proposal_reason = ?, confidence = ?,
+                overdue = ?, overdue_days = ?,
+                supplier_name = ?, normalized_supplier = ?,
+                invoice_number = ?, normalized_invoice_number = ?,
+                invoice_date_iso = ?, due_date_iso = ?, currency = ?, total = ?,
+                extracted_iban_masked = ?, verified_extraction_json = ?, checks_json = ?,
+                matched_supplier_id = ?, error_message = NULL,
+                decided_action = NULL, decided_by = NULL, decided_at = NULL, executed_at = NULL
+            WHERE id = ?
+            """,
+            (
+                extraction.document_type,
+                proposal.status,
+                proposal.proposed_action,
+                proposal.reason,
+                proposal.confidence,
+                int(proposal.overdue),
+                proposal.overdue_days,
+                sup_val,
+                normalize_supplier_name(sup_val),
+                inv.invoice_number.value if inv else None,
+                normalize_invoice_number(inv.invoice_number.value) if inv else None,
+                inv_date_parsed.isoformat() if inv_date_parsed else (inv.invoice_date.value if (inv and inv.invoice_date.value) else None),
+                due_date_parsed.isoformat() if due_date_parsed else (inv.due_date.value if (inv and inv.due_date.value) else None),
+                inv.currency.value if inv else None,
+                str(total_parsed) if total_parsed is not None else (inv.total.value if inv else None),
+                summary.extracted_iban_masked,
+                extraction.model_dump_json(),
+                json.dumps(summary_dict),
+                summary.matched_supplier_id,
+                doc_id,
+            ),
+        )
+        conn.execute("DELETE FROM findings WHERE document_id = ?", (doc_id,))
+        for f in summary.findings:
+            conn.execute(
+                """
+                INSERT INTO findings (document_id, code, severity, category, message, evidence, related_document_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (doc_id, f.code, f.severity, f.category, f.message, f.evidence, f.related_document_id),
+            )
+
+        masked_changes: dict[str, dict[str, str]] = {}
+        for k, pair in changes_raw.items():
+            if "iban" in k.lower():
+                masked_changes[k] = {"old": mask_iban(pair["old"]), "new": mask_iban(pair["new"])}
+            else:
+                masked_changes[k] = {
+                    "old": mask_ibans_in_text(pair["old"]),
+                    "new": mask_ibans_in_text(pair["new"]),
+                }
+        new_values_raw = {**old_values_raw, **{k: v["new"] for k, v in changes_raw.items()}}
+        audit_details: dict[str, Any] = {
+            "changes": masked_changes,
+            "old_values": _mask_audit_field_map({k: old_values_raw[k] for k in changes_raw}),
+            "new_values": _mask_audit_field_map({k: new_values_raw[k] for k in changes_raw}),
+            "failed_checks": failed_checks,
+            "skipped_checks": skipped_checks,
+        }
+        if previous_decision_snapshot is not None:
+            audit_details["reopened_from"] = previous_decision_snapshot
+
+        append_audit(
+            conn,
+            document_id=doc_id,
+            event_type="FIELD_CORRECTED",
+            proposal=proposal.proposed_action,
+            reason=proposal.reason,
+            confidence=proposal.confidence,
+            approver_name=editor,
+            decision=f"EDIT:{','.join(sorted(changes_raw))}",
+            override_reason=clean_reason,
+            old_status=doc["status"],
+            new_status=proposal.status,
+            execution_result=(f"Archived previous file to {Path(archived_path_str).name}" if archived_path_str else None),
+            details=audit_details,
+        )
+        conn.execute("COMMIT")
+        return {
+            "document_id": doc_id,
+            "changed_fields": list(changes_raw.keys()),
+            "old_status": doc["status"],
+            "new_status": proposal.status,
+            "failed_checks": failed_checks,
+            "skipped_checks": skipped_checks,
+            "archived_output_path": archived_path_str,
+        }
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def decide_document_override(
+    db_path: Path,
+    doc_id: int,
+    *,
+    action: str,
+    user: str,
+    reason: str | None,
+    outbox_dir: Path,
+    hold_dir: Path,
+    confirm_replace_payment: bool = False,
+    confirm_override: bool = False,
+) -> dict[str, Any]:
+    """Record an authorized human decision with strict server-side payment safety rules.
+
+    Hard blocks (NEVER payable even with reason or override):
+    - Bank-change letters
+    - Missing Supplier, Amount, Currency, or IBAN
+    - Confirmed duplicates or already-executed matching invoices (including soft-deleted ones)
+    - Unverified unknown suppliers, missing trusted IBAN, invalid IBAN, or changed IBAN
+
+    Other failed/skipped checks require BOTH a written reason AND explicit second confirmation
+    (`confirm_override=True`). Every execution rechecks safety invariants inside SQLite before writing.
+    """
+    approver = _assert_not_blank(user, "Approver name")
+    if action not in ALLOWED_ACTIONS:
+        raise ApprovalError(f"Invalid action {action!r}. Must be one of {sorted(ALLOWED_ACTIONS)}.")
+    clean_reason = (reason or "").strip()
+
+    # Enforce hard payment blocks server-side BEFORE opening the write transaction
+    hard_blocks: list[str] = []
+    if action == "APPROVE_FOR_PAYMENT":
+        hard_blocks = get_payment_hard_blocks(db_path, doc_id)
+        if hard_blocks:
+            raise ApprovalError("Payment blocked: " + " ".join(hard_blocks))
+
+    conn = connect(db_path)
+    archived_path_str: str | None = None
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        doc = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        if doc is None:
+            raise ApprovalError(f"Document #{doc_id} not found.")
+
+        old_status = doc["status"]
+        failed_checks, skipped_checks = _extract_check_status_lists(doc["checks_json"])
+        needs_override_confirm = (
+            action == "APPROVE_FOR_PAYMENT"
+            and (
+                old_status != "PENDING_APPROVAL"
+                or bool(failed_checks)
+                or bool(skipped_checks)
+                or doc["decided_action"] is not None
+            )
+        )
+        is_override = (
+            needs_override_confirm
+            or doc["decided_action"] is not None
+            or action != doc["proposed_action"]
+            or old_status != "PENDING_APPROVAL"
+            or bool(failed_checks)
+            or bool(skipped_checks)
+        )
+        if is_override and not clean_reason:
+            raise ApprovalError("A short reason is required when overriding checks, rejecting, holding, or changing a decision.")
+        if needs_override_confirm and not confirm_override:
+            raise ApprovalError(
+                "Please check the second confirmation box before approving a document with failed/skipped checks or an overridden status."
+            )
+
+        pay_exists = has_existing_payment_instruction(conn, doc_id, outbox_dir)
+        if pay_exists and not confirm_replace_payment:
+            raise ApprovalError(
+                "A payment instruction already exists for this document. "
+                "Please confirm replacing it so this invoice is not paid twice."
+            )
+
+        prev_snapshot: dict[str, Any] | None = None
+        if doc["decided_action"] is not None or pay_exists or old_status in ("APPROVED", "APPROVED_FOR_PAYMENT"):
+            archived_path_str = _archive_existing_output_file(conn, doc_id, outbox_dir, hold_dir)
+            prev_snapshot = {
+                "previous_status": old_status,
+                "previous_action": doc["decided_action"],
+                "previous_decided_by": doc["decided_by"],
+                "previous_decided_at": doc["decided_at"],
+                "archived_output_path": archived_path_str,
+            }
+            conn.execute("DELETE FROM executions WHERE document_id = ?", (doc_id,))
+            conn.execute("DELETE FROM approvals WHERE document_id = ?", (doc_id,))
+
+        missing_payment_fields = get_missing_payment_fields(doc) if action == "APPROVE_FOR_PAYMENT" else []
+        new_status = DECIDED_STATUS_BY_ACTION[action]
+        decision_type = "OVERRIDE" if is_override else "APPROVE_PROPOSED"
+        now = utc_now_iso()
+
+        conn.execute(
+            """
+            INSERT INTO approvals (document_id, approver_name, decision_type, action, override_reason, old_status, new_status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (doc_id, approver, decision_type, action, clean_reason or None, old_status, new_status, now),
+        )
+        conn.execute(
+            """
+            UPDATE documents
+            SET status = ?, decided_action = ?, decided_by = ?, decided_at = ?, executed_at = NULL
+            WHERE id = ?
+            """,
+            (new_status, action, approver, now, doc_id),
+        )
+
+        exec_msg = f"Archived previous file to {Path(archived_path_str).name}" if archived_path_str else None
+        masked_snapshot = _mask_audit_field_map(extract_all_editable_values(doc))
+        audit_details: dict[str, Any] = {
+            "failed_checks": failed_checks,
+            "skipped_checks": skipped_checks,
+            "missing_payment_fields": missing_payment_fields,
+            "second_confirmation": bool(confirm_override),
+            "old_values": {"status": old_status, "action": doc["decided_action"] or "", **masked_snapshot},
+            "new_values": {"status": new_status, "action": action, **masked_snapshot},
+        }
+        if prev_snapshot is not None:
+            audit_details["reopened_from"] = prev_snapshot
+
+        append_audit(
+            conn,
+            document_id=doc_id,
+            event_type=decision_type,
+            proposal=doc["proposed_action"],
+            reason=doc["proposal_reason"],
+            confidence=doc["confidence"],
+            approver_name=approver,
+            decision=action,
+            override_reason=clean_reason or None,
+            old_status=old_status,
+            new_status=new_status,
+            execution_result=exec_msg,
+            details=audit_details,
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+    exec_result = execute_approved_action(
+        db_path,
+        doc_id,
+        expected_action=action,
+        outbox_dir=outbox_dir,
+        hold_dir=hold_dir,
+    )
+    return {
+        "document_id": doc_id,
+        "decision_type": decision_type,
+        "action": action,
+        "approver": approver,
+        "old_status": old_status,
+        "new_status": new_status,
+        "failed_checks": failed_checks,
+        "skipped_checks": skipped_checks,
+        "missing_payment_fields": missing_payment_fields,
+        "payment_instruction_created": bool(
+            action == "APPROVE_FOR_PAYMENT" and exec_result and exec_result.get("status") == "SUCCEEDED"
+        ),
+        "archived_output_path": archived_path_str,
+        "execution": exec_result,
+    }
+
+
+def delete_document_record(
+    db_path: Path,
+    doc_id: int,
+    *,
+    user: str,
+    outbox_dir: Path,
+    hold_dir: Path,
+) -> dict[str, Any]:
+    """Soft-delete one document from the dashboard while keeping the append-only Activity Log intact.
+
+    Archives any active local payment/draft/hold file to <dir>/superseded/ so payment history is never lost.
+    """
+    actor = _assert_not_blank(user, "Approver name")
+    conn = connect(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        doc = conn.execute(
+            "SELECT * FROM documents WHERE id = ? AND deleted_at IS NULL", (doc_id,)
+        ).fetchone()
+        if doc is None:
+            raise ApprovalError(f"Document #{doc_id} not found or already deleted.")
+
+        archived_path = _archive_existing_output_file(conn, doc_id, outbox_dir, hold_dir)
+        now = utc_now_iso()
+        conn.execute(
+            "UPDATE documents SET deleted_at = ?, deleted_by = ? WHERE id = ?",
+            (now, actor, doc_id),
+        )
+        append_audit(
+            conn,
+            document_id=doc_id,
+            event_type="DOCUMENT_DELETED",
+            proposal=doc["proposed_action"],
+            reason=doc["proposal_reason"],
+            confidence=doc["confidence"],
+            approver_name=actor,
+            decision="DELETE",
+            override_reason="Deleted from dashboard by approver",
+            old_status=doc["status"],
+            new_status="DELETED",
+            execution_result=(f"Archived previous file to {Path(archived_path).name}" if archived_path else None),
+            details={"archived_output_path": archived_path, "display_name": _row_get(doc, "display_name") or doc["filename"]},
+        )
+        conn.execute("COMMIT")
+        return {
+            "document_id": doc_id,
+            "archived_output_path": archived_path,
+            "deleted_by": actor,
+            "deleted_at": now,
+        }
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def delete_all_documents(
+    db_path: Path,
+    *,
+    user: str,
+    outbox_dir: Path,
+    hold_dir: Path,
+) -> dict[str, Any]:
+    """Soft-delete all active documents while archiving payment files and keeping the Activity Log intact."""
+    actor = _assert_not_blank(user, "Approver name")
+    conn = connect(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        docs = conn.execute("SELECT * FROM documents WHERE deleted_at IS NULL ORDER BY id").fetchall()
+        now = utc_now_iso()
+        archived_count = 0
+        for doc in docs:
+            doc_id = int(doc["id"])
+            archived_path = _archive_existing_output_file(conn, doc_id, outbox_dir, hold_dir)
+            if archived_path:
+                archived_count += 1
+            conn.execute(
+                "UPDATE documents SET deleted_at = ?, deleted_by = ? WHERE id = ?",
+                (now, actor, doc_id),
+            )
+            append_audit(
+                conn,
+                document_id=doc_id,
+                event_type="DOCUMENT_DELETED",
+                proposal=doc["proposed_action"],
+                reason=doc["proposal_reason"],
+                confidence=doc["confidence"],
+                approver_name=actor,
+                decision="DELETE_ALL",
+                override_reason="Deleted all documents from dashboard by approver",
+                old_status=doc["status"],
+                new_status="DELETED",
+                execution_result=(f"Archived previous file to {Path(archived_path).name}" if archived_path else None),
+                details={"archived_output_path": archived_path},
+            )
+        conn.execute("COMMIT")
+        return {
+            "deleted_count": len(docs),
+            "archived_count": archived_count,
+            "deleted_by": actor,
+            "deleted_at": now,
         }
     except Exception:
         if conn.in_transaction:

@@ -94,3 +94,91 @@ class MongoRunLogger:
             safe_err = redact_secrets(f"{type(exc).__name__}: {exc}", self.settings)
             logger.warning("MongoDB data logger unavailable; continuing with SQLite only (%s)", safe_err)
             return False
+
+    def check_status(self, timeout_ms: int = 1500) -> dict[str, Any]:
+        """Return safe MongoDB connection status & record count without leaking URI/credentials."""
+        if not self.enabled:
+            return {
+                "configured": False,
+                "connected": False,
+                "count": None,
+                "message": "Off (SQLite only)",
+            }
+        try:
+            if self._client is not None:
+                client = self._client
+            else:
+                import pymongo
+
+                client = pymongo.MongoClient(
+                    self.settings.mongodb_uri,
+                    serverSelectionTimeoutMS=timeout_ms,
+                    connectTimeoutMS=timeout_ms,
+                    socketTimeoutMS=timeout_ms,
+                )
+            client.admin.command("ping")  # type: ignore[attr-defined]
+            count = client[self.db_name][self.collection_name].count_documents({})  # type: ignore[index]
+            return {
+                "configured": True,
+                "connected": True,
+                "count": int(count),
+                "message": f"Connected ({count} run(s) logged)",
+            }
+        except Exception as exc:
+            err_name = type(exc).__name__
+            err_text = str(exc)
+            if "TLSV1_ALERT_INTERNAL_ERROR" in err_text or "SSL handshake failed" in err_text:
+                reason = "TLS blocked — check Atlas IP Access List"
+            elif "NoNameservers" in err_text or "ConfigurationError" in err_name:
+                reason = "DNS unreachable (offline)"
+            else:
+                reason = "Unavailable — using SQLite only"
+            return {
+                "configured": True,
+                "connected": False,
+                "count": None,
+                "message": f"Not connected ({reason})",
+            }
+
+    def log_decision(
+        self,
+        *,
+        document_id: int,
+        filename: str,
+        supplier_name: str | None,
+        invoice_number: str | None,
+        currency: str | None,
+        total: str | None,
+        iban_masked: str | None,
+        final_status: str,
+        final_action: str | None,
+        auto_executed: bool,
+        new_supplier_added: bool,
+        decision_reason: str | None,
+    ) -> bool:
+        """Append one final decision summary to MongoDB auto_decisions (masked IBAN, zero secrets)."""
+        if not self.enabled:
+            return False
+        record: dict[str, Any] = {
+            "document_id": document_id,
+            "filename": filename,
+            "supplier_name": supplier_name,
+            "invoice_number": invoice_number,
+            "currency": currency,
+            "total": total,
+            "iban_masked": iban_masked,
+            "final_status": final_status,
+            "final_action": final_action,
+            "auto_executed": auto_executed,
+            "new_supplier_added": new_supplier_added,
+            "decision_reason": redact_secrets(decision_reason or "", self.settings) if decision_reason else None,
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            client = self._get_client()
+            client[self.db_name]["auto_decisions"].insert_one(record)  # type: ignore[index]
+            return True
+        except Exception as exc:
+            safe_err = redact_secrets(f"{type(exc).__name__}: {exc}", self.settings)
+            logger.warning("MongoDB decision logger unavailable; continuing with SQLite only (%s)", safe_err)
+            return False

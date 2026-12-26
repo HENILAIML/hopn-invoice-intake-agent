@@ -1,117 +1,209 @@
 {% extends "base.html" %}
 {% block title %}Two-Step IBAN Change — Document #{{ doc.id }}{% endblock %}
 {% block content %}
-<div class="page-title-row">
-  <div>
-    <a class="muted" href="{{ url_for('document_detail', doc_id=doc.id) }}">&larr; Back to Document #{{ doc.id }}</a>
-    <h1 class="page-title mt-1">Bank Account Change (Two-Step Check)</h1>
-    <p class="page-subtitle">Old account to new account — requires calling the known contact and confirming a 6-digit OTP before saving to the database.</p>
+<div class="detail-top">
+  <a class="btn-back" href="{{ url_for('document_detail', doc_id=doc.id) }}">
+    <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M19 12H5"/>
+      <path d="m11 18-6-6 6-6"/>
+    </svg>
+    Back to Document #{{ doc.id }}
+  </a>
+  {% if demo_otp_mode %}
+    <span class="badge badge-info">Demo mode ON &middot; No SMS sent</span>
+  {% else %}
+    <span class="badge badge-muted">Demo mode OFF</span>
+  {% endif %}
+</div>
+
+<div class="detail-head">
+  <h1 class="detail-title">Bank Account Change</h1>
+  <p class="detail-subtitle">Confirm with the supplier's saved contact using a 6-digit code before updating their trusted IBAN.</p>
+</div>
+
+<!-- Clean 2-Step Progress Indicator -->
+<div class="otp-stepper" aria-label="Verification steps">
+  <div class="otp-step {% if not active_challenge %}is-current{% else %}is-done{% endif %}">
+    <span class="otp-step-num">1</span>
+    <span class="otp-step-text">Request code</span>
+  </div>
+  <span class="otp-step-line" aria-hidden="true"></span>
+  <div class="otp-step {% if active_challenge and active_challenge.status == 'PENDING' %}is-current{% elif active_challenge and active_challenge.status == 'VERIFIED' %}is-done{% endif %}">
+    <span class="otp-step-num">2</span>
+    <span class="otp-step-text">Verify &amp; update</span>
   </div>
 </div>
 
-<div class="card card-accent-orange">
-  <h2>Step 1: Call Supplier &amp; Confirm</h2>
-  <p class="muted mb-1">
-    The new bank account comes directly from this document's verified text
-    (<strong>{{ iban_field_label|friendly_field if iban_field_label else 'None' }}</strong>) and cannot be typed manually.
-    Demo OTP mode is <strong>{% if demo_otp_mode %}ON (Demo only, no SMS is sent){% else %}OFF (default){% endif %}</strong>.
-  </p>
+<div class="otp-layout">
+  <!-- Account Change Summary Card -->
+  <div class="card detail-card otp-summary-card">
+    <div class="card-head-clean">
+      <h2>Account change</h2>
+      <span class="muted">{{ iban_field_label|friendly_field if iban_field_label else 'From document' }}</span>
+    </div>
 
-  <div class="account-compare mb-1">
-    <div>
-      <span class="kpi-label">Old Saved Account</span>
-      <div class="mono mt-xs">{{ old_iban_masked }}</div>
+    <div class="otp-compare">
+      <div class="otp-acct-box">
+        <div class="summary-label">Current saved IBAN</div>
+        <div class="otp-acct-val tabular">{{ old_iban_masked }}</div>
+      </div>
+      <div class="otp-acct-arrow" aria-hidden="true">
+        <svg class="icon-svg" viewBox="0 0 24 24">
+          <path d="M5 12h14"/>
+          <path d="m13 6 6 6-6 6"/>
+        </svg>
+      </div>
+      <div class="otp-acct-box is-new">
+        <div class="summary-label">New IBAN from PDF</div>
+        <div class="otp-acct-val tabular">{{ new_iban_masked }}</div>
+      </div>
     </div>
-    <span class="flow-arrow">&rarr;</span>
-    <div>
-      <span class="kpi-label">New Account</span>
-      <div class="mono mt-xs">{{ new_iban_masked }}</div>
+
+    <div class="otp-meta-grid">
+      <div class="otp-meta-item">
+        <span class="summary-label">Supplier</span>
+        <strong>{{ supplier_name or '-' }}</strong>
+      </div>
+      <div class="otp-meta-item">
+        <span class="summary-label">Known Phone</span>
+        <span class="muted">{{ matched_sup.phone if matched_sup and matched_sup.phone else 'None saved' }}</span>
+      </div>
+      <div class="otp-meta-item">
+        <span class="summary-label">Known Email</span>
+        <span class="muted">{{ matched_sup.email if matched_sup and matched_sup.email else 'None saved' }}</span>
+      </div>
     </div>
+
+    <p class="otp-lock-note">
+      The new IBAN is read directly from this verified document and cannot be typed manually.
+    </p>
   </div>
 
-  <div class="kv-grid mb-1">
-    <div class="kv-key">Supplier</div><div>{{ supplier_name or '-' }}</div>
-    <div class="kv-key">Known Phone</div><div class="mono">{{ matched_sup.phone if matched_sup and matched_sup.phone else '(none stored)' }}</div>
-    <div class="kv-key">Known Email</div><div class="mono">{{ matched_sup.email if matched_sup and matched_sup.email else '(none stored)' }}</div>
-  </div>
-
-  {% if not demo_otp_mode %}
-    <div class="notice">
-      Demo OTP mode is OFF by default. Set <code>DEMO_OTP_MODE=true</code> explicitly to test the local
-      confirmation screen (Demo only, no SMS is sent).
+  <!-- Step 1: Request Code -->
+  <div class="card detail-card">
+    <div class="card-head-clean">
+      <h2>Step 1 &middot; Request OTP Code</h2>
     </div>
-  {% endif %}
 
-  {% if not verified_iban_present %}
-    <div class="notice">This document has no verified extracted IBAN to propose.</div>
-  {% else %}
-    <form method="post" action="{{ url_for('iban_change', doc_id=doc.id) }}" class="mt-1">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-      <input type="hidden" name="step" value="request">
-      <div class="inline-form">
-        <div>
-          <label id="lbl-channel">Trusted Contact Channel</label>
-          <div class="cselect" data-cselect>
-            <input type="hidden" name="channel" value="phone">
-            <button class="cselect-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="lbl-channel">
-              <span class="cselect-label">Trusted phone</span>
-              <svg class="cselect-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-            </button>
-            <ul class="cselect-menu" role="listbox">
-              <li class="cselect-option is-selected" role="option" tabindex="-1" data-value="phone" data-label="Trusted phone" aria-selected="true">
-                <span>Trusted phone</span>
-                <svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
-              </li>
-              <li class="cselect-option" role="option" tabindex="-1" data-value="email" data-label="Trusted email" aria-selected="false">
-                <span>Trusted email</span>
-                <svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
-              </li>
-            </ul>
+    {% if not demo_otp_mode %}
+      <div class="soft-alert soft-alert-amber">
+        Demo OTP mode is OFF by default. Set <code>DEMO_OTP_MODE=true</code> to test the local confirmation screen (Demo only, no SMS is sent).
+      </div>
+    {% endif %}
+
+    {% if not verified_iban_present %}
+      <div class="soft-alert soft-alert-amber">This document has no verified extracted IBAN to propose.</div>
+    {% else %}
+      {% set default_channel = 'phone' if (matched_sup and matched_sup.phone) else 'email' %}
+      <form method="post" action="{{ url_for('iban_change', doc_id=doc.id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="step" value="request">
+        <div class="otp-form-grid">
+          <div>
+            <label id="lbl-channel">Contact channel</label>
+            <div class="cselect full-width" data-cselect>
+              <input type="hidden" name="channel" value="{{ default_channel }}">
+              <button class="cselect-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="lbl-channel">
+                <span class="cselect-label">{{ 'Trusted phone' if default_channel == 'phone' else 'Trusted email' }}</span>
+                <svg class="cselect-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+              <ul class="cselect-menu" role="listbox">
+                <li class="cselect-option {% if default_channel == 'phone' %}is-selected{% endif %}" role="option" tabindex="-1" data-value="phone" data-label="Trusted phone" aria-selected="{{ 'true' if default_channel == 'phone' else 'false' }}">
+                  <span>Trusted phone</span>
+                  <svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
+                </li>
+                <li class="cselect-option {% if default_channel == 'email' %}is-selected{% endif %}" role="option" tabindex="-1" data-value="email" data-label="Trusted email" aria-selected="{{ 'true' if default_channel == 'email' else 'false' }}">
+                  <span>Trusted email</span>
+                  <svg class="cselect-check" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>
+                </li>
+              </ul>
+            </div>
+          </div>
+          <div>
+            <label for="note">Confirmation note (required)</label>
+            <input class="full-width" id="note" name="note" type="text" placeholder="e.g. Confirmed with accounts team" required>
           </div>
         </div>
-        <div class="flex-grow-md">
-          <label for="note">Out-of-Band Confirmation Note (required)</label>
-          <input class="full-width" id="note" name="note" type="text" placeholder="Called known contact to confirm bank change" required>
-        </div>
-        <button class="btn btn-primary" type="submit">Step 1: Request OTP Challenge</button>
-      </div>
-    </form>
-  {% endif %}
-</div>
-
-{% if active_challenge %}
-<div class="card">
-  <h2>Step 2: Confirm Challenge #{{ active_challenge.id }}</h2>
-  <div class="kv-grid mb-1">
-    <div class="kv-key">Challenge ID</div><div class="mono">#{{ active_challenge.id }}</div>
-    <div class="kv-key">Status</div><div><span class="badge {% if active_challenge.status == 'VERIFIED' %}badge-ok{% elif active_challenge.status in ('LOCKED', 'EXPIRED') %}badge-bad{% else %}badge-warn{% endif %}">{{ active_challenge.status }}</span></div>
-    <div class="kv-key">Supplier</div><div>{{ active_challenge.supplier_name }}</div>
-    <div class="kv-key">Old IBAN</div><div class="mono">{{ active_challenge.old_iban_masked }}</div>
-    <div class="kv-key">New IBAN</div><div class="mono">{{ active_challenge.new_iban_masked }}</div>
-    <div class="kv-key">Contact Used</div><div class="mono">{{ active_challenge.trusted_contact }} ({{ active_challenge.contact_channel }})</div>
-    <div class="kv-key">Expires At (UTC)</div><div class="mono">{{ active_challenge.expires_at }}</div>
-    <div class="kv-key">Remaining Attempts</div><div class="mono">{{ active_challenge.remaining_attempts }} / {{ active_challenge.max_attempts }}</div>
+        <button class="btn {% if active_challenge and active_challenge.status == 'PENDING' %}btn-secondary{% else %}btn-primary{% endif %} mt-1" type="submit">
+          {{ 'Request New Code' if active_challenge else 'Send 6-Digit Code' }}
+        </button>
+      </form>
+    {% endif %}
   </div>
 
-  {% if demo_code %}
-    <div class="notice">
-      <strong>Demo only, no SMS is sent.</strong> Local demo OTP:
-      <span class="demo-code">{{ demo_code }}</span>
+  <!-- Step 2: Verify Code -->
+  {% if active_challenge %}
+  <div class="card detail-card otp-verify-card">
+    <div class="card-head-clean">
+      <h2>Step 2 &middot; Enter 6-Digit Code</h2>
+      <span class="badge {% if active_challenge.status == 'VERIFIED' %}badge-ok{% elif active_challenge.status in ('LOCKED', 'EXPIRED') %}badge-bad{% else %}badge-warn{% endif %}">
+        {{ active_challenge.status }}
+      </span>
     </div>
-  {% endif %}
 
-  {% if active_challenge.status == 'PENDING' %}
-    <form class="inline-form mt-1" method="post" action="{{ url_for('iban_change', doc_id=doc.id) }}">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-      <input type="hidden" name="step" value="verify">
-      <input type="hidden" name="challenge_id" value="{{ active_challenge.id }}">
-      <div>
-        <label for="otp">6-Digit OTP</label>
-        <input id="otp" name="otp" type="text" inputmode="numeric" required placeholder="000000">
+    {% if demo_code %}
+      <div class="otp-demo-box">
+        <div class="otp-demo-copy">
+          <span class="otp-demo-title">Local demo code</span>
+          <span class="muted">Demo only, no SMS is sent</span>
+        </div>
+        <span class="demo-code">{{ demo_code }}</span>
       </div>
-      <button class="btn btn-primary" type="submit">Step 2: Verify OTP &amp; Update Trusted IBAN</button>
-    </form>
+    {% endif %}
+
+    {% if active_challenge.status == 'PENDING' %}
+      <form class="otp-verify-form" method="post" action="{{ url_for('iban_change', doc_id=doc.id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="step" value="verify">
+        <input type="hidden" name="challenge_id" value="{{ active_challenge.id }}">
+        <div class="otp-input-group">
+          <label for="otp">Verification code</label>
+          <input
+            class="otp-digit-input tabular"
+            id="otp"
+            name="otp"
+            type="text"
+            inputmode="numeric"
+            autocomplete="one-time-code"
+            placeholder="000000"
+            required
+          >
+        </div>
+        <button class="btn btn-primary btn-lg" type="submit">Verify &amp; Update IBAN</button>
+      </form>
+    {% elif active_challenge.status == 'VERIFIED' %}
+      <div class="soft-alert otp-alert-blue">
+        <strong>Trusted IBAN updated.</strong> Return to Document #{{ doc.id }} to review or recheck.
+      </div>
+    {% elif active_challenge.status == 'LOCKED' %}
+      <div class="soft-alert soft-alert-red">
+        Too many wrong attempts — this challenge is <strong>LOCKED</strong>. Request a new code above.
+      </div>
+    {% elif active_challenge.status == 'EXPIRED' %}
+      <div class="soft-alert soft-alert-red">
+        This code has <strong>expired</strong>. Request a new code above.
+      </div>
+    {% endif %}
+
+    <div class="otp-meta-grid otp-meta-bordered">
+      <div class="otp-meta-item">
+        <span class="summary-label">Challenge ID</span>
+        <span class="tabular">#{{ active_challenge.id }}</span>
+      </div>
+      <div class="otp-meta-item">
+        <span class="summary-label">Remaining Attempts</span>
+        <span class="tabular">{{ active_challenge.remaining_attempts }} / {{ active_challenge.max_attempts }}</span>
+      </div>
+      <div class="otp-meta-item">
+        <span class="summary-label">Contact Used</span>
+        <span class="muted">{{ active_challenge.trusted_contact }} ({{ active_challenge.contact_channel }})</span>
+      </div>
+      <div class="otp-meta-item">
+        <span class="summary-label">Expires At (UTC)</span>
+        <span class="muted tabular">{{ active_challenge.expires_at }}</span>
+      </div>
+    </div>
+  </div>
   {% endif %}
 </div>
-{% endif %}
 {% endblock %}
