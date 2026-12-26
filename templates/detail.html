@@ -182,7 +182,7 @@
       {% endif %}
 
       {% if is_new_vendor %}
-      <form method="post" action="{{ url_for('action_verify_and_approve', doc_id=doc.id) }}" class="mb-1">
+      <form id="verify-new-vendor" method="post" action="{{ url_for('action_verify_and_approve', doc_id=doc.id) }}" class="mb-1">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="edit-grid mb-1">
           <div>
@@ -238,6 +238,35 @@
           <button class="btn btn-danger-outline" type="submit" name="action" value="REJECT">Reject</button>
         </div>
       </form>
+
+      {% if can_mark_ready %}
+      <form id="mark-ready" method="post" action="{{ url_for('action_mark_ready', doc_id=doc.id) }}" class="mt-1">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="soft-alert soft-alert-amber mb-1">
+          <strong>Manual override: Move to {% if is_new_vendor %}Pending{% else %}Ready to Pay{% endif %}</strong>
+          <div>This does <strong>not</strong> pay the bill. It requires a written reason and confirmation, and is recorded in the Activity Log.</div>
+          {% if is_new_vendor %}
+          <div>Because this is a new vendor, it will move to <strong>Pending</strong> and still require trusted-contact verification before paying.</div>
+          {% endif %}
+        </div>
+        <div class="mb-1">
+          <label for="mark_ready_reason">Reason to move to {% if is_new_vendor %}Pending{% else %}Ready to Pay{% endif %} (required)</label>
+          <input class="full-width" id="mark_ready_reason" name="reason" type="text" placeholder="Explain why you checked the warnings and want to mark this Ready to Pay" required>
+        </div>
+        <label class="confirm-check mb-1">
+          <input type="checkbox" name="confirm_ready_override" value="1" required>
+          <span>I reviewed the warnings and skipped checks and confirm moving this bill to {% if is_new_vendor %}Pending{% else %}Ready to Pay{% endif %}.</span>
+        </label>
+        <button class="btn btn-primary" type="submit">Move to {% if is_new_vendor %}Pending{% else %}Ready to Pay{% endif %}</button>
+      </form>
+      {% elif doc.status in ('FLAGGED', 'NEEDS_CLARIFICATION') and ready_override_blocks %}
+      <div class="soft-alert soft-alert-red mt-1">
+        <strong>Cannot move to Ready to Pay:</strong>
+        {% for blk in ready_override_blocks %}
+          <div>&bull; {{ blk }}</div>
+        {% endfor %}
+      </div>
+      {% endif %}
     </div>
     {% endif %}
 

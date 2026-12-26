@@ -2218,3 +2218,200 @@ def verify_new_vendor_and_approve(
         )
     approved = approve_document(db_path, doc_id, user=reviewer, outbox_dir=outbox_dir, hold_dir=hold_dir)
     return {"supplier": added, "recheck": rch, "approval": approved}
+
+
+_READY_OVERRIDE_HARD_FINDINGS = {
+    "hidden_text",
+    "instruction_to_reader",
+    "confirmed_duplicate",
+    "invalid_iban",
+    "shared_iban_other_supplier",
+    "iban_mismatch",
+    "bank_change_announced",
+    "credit_note_or_negative",
+    "unsupported_currency",
+    "mixed_currencies",
+    "non_two_decimal_currency",
+    "unknown_document_type",
+}
+
+
+def get_ready_override_blocks(db_path: Path, doc_id: int) -> list[str]:
+    """Return hard security/safety reasons that forbid manually moving a doc to Ready to Pay.
+
+    Allows manual override ONLY for Needs Review documents (FLAGGED / NEEDS_CLARIFICATION)
+    that do not have critical blocks (Rejected, duplicates, prompt injection, invalid/changed/
+    shared IBAN, bank-change letters, credit notes, zero/negative totals, non-EUR, or missing
+    core payment fields).
+    """
+    blocks: list[str] = []
+    conn = connect(db_path)
+    try:
+        doc = conn.execute("SELECT * FROM documents WHERE id = ? AND deleted_at IS NULL", (doc_id,)).fetchone()
+        if doc is None:
+            return ["Document not found."]
+        if doc["status"] == "REJECTED":
+            blocks.append("Rejected documents cannot be moved to Ready to Pay. Reopen with a written reason first.")
+        elif doc["status"] not in ("FLAGGED", "NEEDS_CLARIFICATION"):
+            blocks.append(f"Only Needs Review documents can be manually moved to Ready to Pay (current status: {doc['status']}).")
+        if doc["document_type"] == "supplier_letter":
+            blocks.append("A bank-change letter can never be moved to Ready to Pay.")
+        elif doc["document_type"] != "invoice":
+            blocks.append("Only invoice documents can be moved to Ready to Pay.")
+
+        missing = get_missing_payment_fields(doc)
+        if missing:
+            blocks.append(f"Missing required payment field(s): {', '.join(missing)}.")
+
+        if doc["document_type"] == "invoice":
+            curr_val = (doc["currency"] or "").strip().upper()
+            if curr_val and curr_val != "EUR":
+                blocks.append(f"Unsupported currency {curr_val} cannot be moved to Ready to Pay (only EUR is supported).")
+            total_dec = parse_decimal(doc["total"])
+            if total_dec is not None and total_dec <= Decimal("0"):
+                blocks.append("Zero or negative invoice total cannot be moved to Ready to Pay.")
+            if re.search(r"\bcredit\s+note\b", doc["visible_text"] or "", re.IGNORECASE):
+                blocks.append("Credit note documents can never be moved to Ready to Pay.")
+
+        paid_dup = find_executed_payment_duplicate(
+            conn,
+            sha256=doc["sha256"],
+            norm_sup=doc["normalized_supplier"],
+            norm_num=doc["normalized_invoice_number"],
+            exclude_doc_id=doc_id,
+        )
+        if paid_dup is not None:
+            blocks.append(f"Already executed for payment on document #{paid_dup} (cannot pay twice).")
+
+        finding_codes = {
+            r["code"]
+            for r in conn.execute(
+                "SELECT code FROM findings WHERE document_id = ? AND resolved = 0", (doc_id,)
+            ).fetchall()
+        }
+        hit_hard = sorted(finding_codes & _READY_OVERRIDE_HARD_FINDINGS)
+        for code in hit_hard:
+            if code in ("hidden_text", "instruction_to_reader"):
+                blocks.append("Prompt injection or hidden instructions cannot be overridden.")
+            elif code == "confirmed_duplicate":
+                blocks.append("Confirmed duplicate invoice cannot be moved to Ready to Pay.")
+            elif code == "invalid_iban":
+                blocks.append("Invalid IBAN cannot be moved to Ready to Pay.")
+            elif code == "shared_iban_other_supplier":
+                blocks.append("IBAN belonging to another vendor cannot be moved to Ready to Pay.")
+            elif code in ("iban_mismatch", "bank_change_announced"):
+                blocks.append("Changed IBAN must go through trusted-contact two-step verification.")
+            elif code == "credit_note_or_negative":
+                blocks.append("Credit note or negative invoice cannot be moved to Ready to Pay.")
+            elif code in ("unsupported_currency", "mixed_currencies", "non_two_decimal_currency"):
+                blocks.append("Currency issue cannot be overridden (only EUR is supported).")
+            elif code == "unknown_document_type":
+                blocks.append("Non-invoice document cannot be moved to Ready to Pay.")
+    finally:
+        conn.close()
+    # Deduplicate while preserving order
+    return list(dict.fromkeys(blocks))
+
+
+def move_to_ready_to_pay(
+    db_path: Path,
+    doc_id: int,
+    *,
+    user: str,
+    reason: str,
+    confirm_override: bool = False,
+) -> dict[str, Any]:
+    """Manually override an eligible Needs Review invoice into Ready to Pay (PENDING_APPROVAL).
+
+    Requires a written reason AND explicit confirmation checkbox. Preserves all hard security
+    blocks (Rejected, duplicates, prompt injection, invalid/changed/shared IBAN, bank letters,
+    credit notes, non-EUR, zero/negative totals). Never executes payment automatically, and keeps
+    `unknown_supplier` unresolved so new vendors still land in Pending and require trusted-contact
+    verification before paying. Writes an immutable MANUAL_READY_OVERRIDE audit entry.
+    """
+    approver = _assert_not_blank(user, "Approver name")
+    clean_reason = _assert_not_blank(reason, "Reason for moving to Ready to Pay")
+    if not confirm_override:
+        raise ApprovalError(
+            "Please check the confirmation box confirming you reviewed the warnings and skipped checks."
+        )
+
+    blocks = get_ready_override_blocks(db_path, doc_id)
+    if blocks:
+        raise ApprovalError("Cannot move to Ready to Pay: " + " ".join(blocks))
+
+    conn = connect(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        doc = conn.execute("SELECT * FROM documents WHERE id = ? AND deleted_at IS NULL", (doc_id,)).fetchone()
+        if doc is None:
+            raise ApprovalError(f"Document #{doc_id} not found.")
+        old_status = doc["status"]
+        failed_checks, skipped_checks = _extract_check_status_lists(doc["checks_json"])
+        unresolved_rows = conn.execute(
+            "SELECT id, code FROM findings WHERE document_id = ? AND resolved = 0",
+            (doc_id,),
+        ).fetchall()
+        now = utc_now_iso()
+        overridden_codes: list[str] = []
+        is_new_vendor = False
+        for row in unresolved_rows:
+            if row["code"] == "unknown_supplier":
+                is_new_vendor = True
+                continue
+            overridden_codes.append(row["code"])
+            conn.execute(
+                """
+                UPDATE findings
+                SET resolved = 1, resolved_by = ?, resolved_at = ?, resolution_note = ?
+                WHERE id = ?
+                """,
+                (approver, now, f"Manual Ready to Pay override: {clean_reason}", row["id"]),
+            )
+        new_reason = (
+            f"Manually moved to {'Pending (New Vendor - Not Verified)' if is_new_vendor else 'Ready to Pay'} "
+            f"by {approver}: {clean_reason}"
+        )
+        conn.execute(
+            """
+            UPDATE documents
+            SET status = 'PENDING_APPROVAL',
+                proposed_action = 'APPROVE_FOR_PAYMENT',
+                proposal_reason = ?
+            WHERE id = ?
+            """,
+            (new_reason, doc_id),
+        )
+        append_audit(
+            conn,
+            document_id=doc_id,
+            event_type="MANUAL_READY_OVERRIDE",
+            proposal="APPROVE_FOR_PAYMENT",
+            reason=new_reason,
+            approver_name=approver,
+            decision="MOVE_TO_READY_TO_PAY",
+            override_reason=clean_reason,
+            old_status=old_status,
+            new_status="PENDING_APPROVAL",
+            details={
+                "overridden_finding_codes": sorted(set(overridden_codes)),
+                "failed_checks": failed_checks,
+                "skipped_checks": skipped_checks,
+                "kept_new_vendor_gate": is_new_vendor,
+            },
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+    return {
+        "document_id": doc_id,
+        "old_status": old_status,
+        "new_status": "PENDING_APPROVAL",
+        "is_new_vendor": is_new_vendor,
+        "overridden_finding_codes": sorted(set(overridden_codes)),
+    }

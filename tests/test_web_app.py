@@ -1149,3 +1149,88 @@ def test_eight_status_tabs_exact_counts_and_transitions(
     assert tabs_unverified["Approved"] == 1 and tabs_unverified["Paid"] == 0
     assert "01_invoice_supplier_a.pdf" in client.get("/?status=APPROVED").get_data(as_text=True)
     assert "01_invoice_supplier_a.pdf" not in client.get("/?status=PAID").get_data(as_text=True)
+
+
+def test_manual_mark_ready_override_and_hard_blocks(
+    seeded_db: Path, tmp_path: Path, sample_fake_extractor, samples_dir: Path
+) -> None:
+    """Manual Move to Ready to Pay requires reason + checkbox, logs audit, and preserves hard blocks."""
+    from src.checks import _TOTAL_LABEL_RE
+
+    # Regression check for plain space-separated formatted total lines
+    m = _TOTAL_LABEL_RE.search("TOTAL DUE 1,190.00")
+    assert m is not None and (m.group(2) or m.group(3) or m.group(4)) == "1,190.00"
+    assert _TOTAL_LABEL_RE.search("Total 2 items") is None
+
+    r1 = process_document(samples_dir / "01_invoice_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    r3 = process_document(samples_dir / "03_duplicate_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    r4 = process_document(samples_dir / "04_bad_arithmetic_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    r5 = process_document(samples_dir / "05_bank_change_letter_supplier_a.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+    r6 = process_document(samples_dir / "06_prompt_injection_supplier_b.pdf", db_path=seeded_db, extractor=sample_fake_extractor, as_of=date(2026, 12, 26))
+
+    app, settings = _make_test_app(seeded_db, tmp_path)
+    client = app.test_client()
+    # Viewer gets 403 and sees no mark-ready link
+    _login(client, "bob", "viewer-pass-test")
+    v_home = client.get("/").get_data(as_text=True)
+    assert "#mark-ready" not in v_home
+    vtok = _extract_csrf(v_home)
+    assert client.post(
+        f"/documents/{r4['document_id']}/mark-ready",
+        data={"csrf_token": vtok, "reason": "try", "confirm_ready_override": "1"},
+    ).status_code == 403
+
+    # Approver
+    client.post("/logout", data={"csrf_token": vtok})
+    _login(client, "alice", "approver-pass-test")
+    home = client.get("/").get_data(as_text=True)
+    assert f'href="/documents/{r4["document_id"]}#mark-ready"' in home
+    assert f'href="/documents/{r3["document_id"]}#mark-ready"' not in home
+    assert f'href="/documents/{r5["document_id"]}#mark-ready"' not in home
+    assert f'href="/documents/{r6["document_id"]}#mark-ready"' not in home
+
+    tok = _extract_csrf(client.get(f"/documents/{r4['document_id']}").get_data(as_text=True))
+    # Hard blocks strictly refused even with reason + checkbox
+    for blocked_id in (r1["document_id"], r3["document_id"], r5["document_id"], r6["document_id"]):
+        resp = client.post(
+            f"/documents/{blocked_id}/mark-ready",
+            data={"csrf_token": tok, "reason": "force", "confirm_ready_override": "1"},
+            follow_redirects=True,
+        )
+        assert "Cannot move to Ready to Pay:" in resp.get_data(as_text=True)
+
+    # Missing reason or unchecked checkbox refused on eligible Needs Review doc (#4)
+    resp_no_cb = client.post(
+        f"/documents/{r4['document_id']}/mark-ready",
+        data={"csrf_token": tok, "reason": "Reviewed math with team"},
+        follow_redirects=True,
+    )
+    assert "confirmation box" in resp_no_cb.get_data(as_text=True)
+    assert get_document(settings.db_path, r4["document_id"])["status"] == "FLAGGED"
+
+    resp_no_reason = client.post(
+        f"/documents/{r4['document_id']}/mark-ready",
+        data={"csrf_token": tok, "reason": "   ", "confirm_ready_override": "1"},
+        follow_redirects=True,
+    )
+    assert "Please fill in the required note or reason before saving." in resp_no_reason.get_data(as_text=True)
+    assert get_document(settings.db_path, r4["document_id"])["status"] == "FLAGGED"
+
+    # Valid override moves #4 to PENDING_APPROVAL WITHOUT creating a payment file, and writes audit log
+    resp_ok = client.post(
+        f"/documents/{r4['document_id']}/mark-ready",
+        data={"csrf_token": tok, "reason": "Verified rounding difference with supplier", "confirm_ready_override": "1"},
+        follow_redirects=True,
+    )
+    assert "Manually moved document" in resp_ok.get_data(as_text=True)
+    doc4 = get_document(settings.db_path, r4["document_id"])
+    assert doc4["status"] == "PENDING_APPROVAL"
+    assert doc4["proposed_action"] == "APPROVE_FOR_PAYMENT"
+    assert not (settings.outbox_dir / f"payment_doc_{r4['document_id']}.json").exists()
+
+    from src.db import get_audit_log
+    events = [e for e in get_audit_log(settings.db_path, document_id=r4["document_id"]) if e["event_type"] == "MANUAL_READY_OVERRIDE"]
+    assert len(events) == 1
+    assert events[0]["approver_name"] == "alice"
+    assert events[0]["override_reason"] == "Verified rounding difference with supplier"
+

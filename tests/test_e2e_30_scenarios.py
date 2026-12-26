@@ -294,6 +294,8 @@ def test_e2e_30_mock_scenarios_and_full_ui_verification(tmp_path: Path) -> None:
     c.post("/login", data={"csrf_token": ltok, "username": "bob", "password": "pw-b"})
     v_home = c.get("/").get_data(as_text=True)
     vtok = re.search(r'name="csrf_token"\s+value="([^"]+)"', v_home).group(1)
+    assert 'value="APPROVE_FOR_PAYMENT"' not in v_home
+    assert "#verify-new-vendor" not in v_home
     assert c.post("/documents/1/decide", data={"csrf_token": vtok, "action": "APPROVE_FOR_PAYMENT"}).status_code == 403
     assert c.post("/documents/6/verify-and-approve", data={"csrf_token": vtok, "email": "x@y.com", "note": "n", "confirm_trusted_contact": "1"}).status_code == 403
 
@@ -310,6 +312,13 @@ def test_e2e_30_mock_scenarios_and_full_ui_verification(tmp_path: Path) -> None:
     assert tabs["Needs Review"] == 13 and tabs["Rejected"] == 8
     assert tabs["Pending"] >= 1 and tabs["Ready to Pay"] + tabs["Pending"] == 9
     assert "New Vendor - Not Verified" in home
+    # Inline list actions: old/saved Ready to Pay has Approve POST, new vendor Pending links to #verify-new-vendor
+    assert 'action="/documents/1/decide"' in home and 'value="APPROVE_FOR_PAYMENT"' in home
+    assert 'href="/documents/6#verify-new-vendor"' in home
+    # Blocked Needs Review & Rejected rows never get an inline Approve POST in the list
+    for label, expected, _, res in results:
+        if expected in ("NEEDS_REVIEW", "REJECTED"):
+            assert f'action="/documents/{res["document_id"]}/decide"' not in home
     for raw_iban in (IBAN_ALPHA, IBAN_BETA, IBAN_NEW_1, IBAN_NEW_2, IBAN_NEW_3, IBAN_ALT, IBAN_BAD_MOD):
         assert raw_iban not in home
 

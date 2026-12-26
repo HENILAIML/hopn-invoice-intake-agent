@@ -70,8 +70,10 @@ from src.approval import (
     extract_all_editable_values,
     get_missing_payment_fields,
     get_payment_hard_blocks,
+    get_ready_override_blocks,
     has_existing_payment_instruction,
     is_payment_verified,
+    move_to_ready_to_pay,
     override_document,
     recheck_document,
     reopen_document,
@@ -360,6 +362,8 @@ def _friendly_error_message(msg: str) -> str:
     Called AFTER secret and IBAN redaction so sensitive values can never appear.
     """
     low = msg.lower()
+    if low.startswith("cannot move to ready to pay:"):
+        return msg
     if "approve_for_payment is allowed only in pending_approval" in low:
         return (
             "This bill cannot be paid yet because it still has open issues (only bills marked Ready to Pay can be paid). "
@@ -859,6 +863,8 @@ def create_app(
             st = d["status"]
             d["payment_verified"] = False
             d["is_new_vendor"] = False
+            d["payment_hard_blocks"] = []
+            d["can_mark_ready"] = False
             d.update(_compute_due_meta(d))
             if st in approved_group_statuses:
                 full = get_document(cfg.db_path, d["id"])
@@ -873,11 +879,15 @@ def create_app(
                         f.get("code") == "unknown_supplier" and not f.get("resolved")
                         for f in (full.get("findings") or [])
                     )
+                if not d["is_new_vendor"]:
+                    d["payment_hard_blocks"] = get_payment_hard_blocks(cfg.db_path, d["id"])
                 d["bucket"] = "PENDING" if d["is_new_vendor"] else "READY_TO_PAY"
             elif st == "REJECTED":
                 d["bucket"] = "REJECTED"
             else:
                 d["bucket"] = "NEEDS_REVIEW"
+                if st in ("FLAGGED", "NEEDS_CLARIFICATION"):
+                    d["can_mark_ready"] = not get_ready_override_blocks(cfg.db_path, d["id"])
 
         counts = {
             "total": len(docs),
@@ -1222,6 +1232,8 @@ def create_app(
         skipped_checks = [c for c in masked_checks if c.get("status") == "NOT_RUN"]
         missing_payment_fields = get_missing_payment_fields(doc)
         payment_hard_blocks = get_payment_hard_blocks(cfg.db_path, doc_id)
+        ready_override_blocks = get_ready_override_blocks(cfg.db_path, doc_id)
+        can_mark_ready = (doc.get("status") in ("FLAGGED", "NEEDS_CLARIFICATION")) and not ready_override_blocks
         payment_verified = is_payment_verified(doc, cfg.outbox_dir)
         due_meta = _compute_due_meta(doc)
         has_security_outage = any(
@@ -1254,6 +1266,8 @@ def create_app(
             skipped_checks=skipped_checks,
             missing_payment_fields=missing_payment_fields,
             payment_hard_blocks=payment_hard_blocks,
+            ready_override_blocks=ready_override_blocks,
+            can_mark_ready=can_mark_ready,
             payment_verified=payment_verified,
             payment_file_exists=payment_file_exists,
             has_check_warnings=has_check_warnings,
@@ -1544,6 +1558,29 @@ def create_app(
         except ApprovalError as exc:
             flash(_safe_error_text(exc, cfg), "error")
         return redirect(url_for("index"))
+
+    @app.route("/documents/<int:doc_id>/mark-ready", methods=["POST"])
+    @_require_approver
+    def action_mark_ready(doc_id: int):
+        """Manually move an eligible Needs Review invoice to Ready to Pay (requires reason + confirmation)."""
+        reason = (request.form.get("reason") or "").strip()
+        confirm_override = request.form.get("confirm_ready_override") == "1"
+        try:
+            res = move_to_ready_to_pay(
+                cfg.db_path,
+                doc_id,
+                user=session["user"],
+                reason=reason,
+                confirm_override=confirm_override,
+            )
+            dest = "Pending (New Vendor - Not Verified)" if res["is_new_vendor"] else "Ready to Pay"
+            flash(
+                mask_ibans_in_text(f"Manually moved document #{doc_id} to {dest} (logged in Activity Log)."),
+                "success",
+            )
+        except ApprovalError as exc:
+            flash(_safe_error_text(exc, cfg), "error")
+        return redirect(url_for("document_detail", doc_id=doc_id))
 
     @app.route("/documents/<int:doc_id>/reopen", methods=["POST"])
     @_require_approver
@@ -1967,7 +2004,7 @@ def create_app(
             ev = e["event_type"] or ""
             if ev == "PROPOSED":
                 group = "checked"
-            elif ev in ("APPROVE_PROPOSED", "OVERRIDE"):
+            elif ev in ("APPROVE_PROPOSED", "OVERRIDE", "MANUAL_READY_OVERRIDE"):
                 group = "decisions"
             elif ev == "EXECUTED":
                 group = "executed"

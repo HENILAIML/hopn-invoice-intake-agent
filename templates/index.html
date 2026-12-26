@@ -349,6 +349,19 @@
           </td>
           <td class="text-right nowrap">
             <div class="gap-row gap-row-end">
+              {% if session.get('role') == 'approver' %}
+                {% if d.bucket == 'READY_TO_PAY' and not d.payment_hard_blocks %}
+                <form method="post" action="{{ url_for('action_decide', doc_id=d.id) }}" data-confirm="Approve document #{{ d.id }} for mock payment?">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <input type="hidden" name="action" value="APPROVE_FOR_PAYMENT">
+                  <button class="btn btn-primary btn-sm" type="submit">Approve</button>
+                </form>
+                {% elif d.bucket == 'PENDING' %}
+                <a class="btn btn-primary btn-sm" href="{{ url_for('document_detail', doc_id=d.id) }}#verify-new-vendor">Verify &amp; Approve</a>
+                {% elif d.bucket == 'NEEDS_REVIEW' and d.can_mark_ready %}
+                <a class="btn btn-sm" href="{{ url_for('document_detail', doc_id=d.id) }}#mark-ready">Ready to Pay</a>
+                {% endif %}
+              {% endif %}
               <a class="btn btn-sm" href="{{ url_for('document_detail', doc_id=d.id) }}">Open</a>
               {% if session.get('role') == 'approver' %}
               <div class="row-menu {% if loop.revindex <= 2 and docs|length > 2 %}is-dropup{% endif %}" data-row-menu>

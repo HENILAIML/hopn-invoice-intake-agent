@@ -151,9 +151,11 @@ _TOTAL_LABEL_RE = re.compile(
     r"(?<!sub)(?<!sub-)(?<!line )(?<!line-)(?<!vat )(?<!tax )(?<!net )(?<!discount )(?<!btw )(?<!btw-)"
     r"\b(grand\s+total|total\s+due|amount\s+due|balance\s+due|invoice\s+total|total|totaal)\b"
     r"(?:\s*/\s*(?:grand\s+total|total\s+due|amount\s+due|balance\s+due|total|totaal)\b)?"
-    r"(?:\s*[:=]\s*(?:(?:EUR|USD|GBP|CHF|INR|JPY|CAD|AUD|SEK|NOK|DKK|PLN|CZK|KWD|BHD|OMR|KRW)\s+|[€$£]\s*)?"
-    r"|\s+(?:(?:EUR|USD|GBP|CHF|INR|JPY|CAD|AUD|SEK|NOK|DKK|PLN|CZK|KWD|BHD|OMR|KRW)\s+|[€$£]\s*))"
-    r"(-?\d[\d.,]*)",
+    r"(?:"
+    r"\s*[:=]\s*(?:(?:EUR|USD|GBP|CHF|INR|JPY|CAD|AUD|SEK|NOK|DKK|PLN|CZK|KWD|BHD|OMR|KRW)\s+|[€$£]\s*)?(-?\d[\d.,]*)"
+    r"|\s+(?:(?:EUR|USD|GBP|CHF|INR|JPY|CAD|AUD|SEK|NOK|DKK|PLN|CZK|KWD|BHD|OMR|KRW)\s+|[€$£]\s*)(-?\d[\d.,]*)"
+    r"|\s+(-?\d{1,3}(?:[.,]\d{3})*[.,]\d{2})(?!\d)"
+    r")",
     re.IGNORECASE,
 )
 _INVOICE_VAT_RATE_RE = re.compile(
@@ -861,7 +863,8 @@ def _check_arithmetic(
         if _EXCLUDED_TOTAL_LINE_RE.search(line):
             continue
         for match in _TOTAL_LABEL_RE.finditer(line):
-            amt = parse_decimal(match.group(2))
+            raw_amt = match.group(2) or match.group(3) or match.group(4)
+            amt = parse_decimal(raw_amt)
             if amt is not None:
                 rounded = round_money(amt)
                 if all(abs(rounded - prev) > TOLERANCE for prev in total_candidates):
