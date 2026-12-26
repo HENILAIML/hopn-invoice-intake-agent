@@ -338,7 +338,7 @@ def test_skipped_required_check_keeps_document_in_needs_review() -> None:
         prop = propose_action(ext, summary)
         assert prop.status != "PENDING_APPROVAL", f"{skipped_name}=NOT_RUN must not be Ready to Pay"
         assert prop.proposed_action == "ASK_SUPPLIER"
-        assert skipped_name in prop.reason
+        assert prop.reason.lower().startswith("needs review because ")
 
 
 def test_hard_blocks_refuse_on_server_and_hide_approve_button(tmp_path: Path) -> None:

@@ -77,6 +77,7 @@ from src.approval import (
     reopen_document,
     resolve_finding,
     update_document_fields_override,
+    verify_new_vendor_and_approve,
 )
 from src.checks import mask_iban, mask_ibans_in_text, normalize_iban
 from src.config import PROJECT_ROOT, Settings, redact_secrets
@@ -537,7 +538,14 @@ def create_app(
         "possible_duplicate": "Possible Duplicate",
         "iban_mismatch": "Different Bank Account",
         "invalid_iban": "Invalid Bank Account",
-        "unknown_supplier": "New Supplier",
+        "shared_iban_other_supplier": "Bank Account Used by Another Supplier",
+        "missing_iban": "Missing Bank Account",
+        "unsupported_currency": "Unsupported Currency",
+        "iban_unique_supplier": "Bank Account Unique to Supplier",
+        "single_invoice_in_pdf": "One Invoice Per File",
+        "multiple_invoices_in_pdf": "Multiple Invoices in One File",
+        "partial_payment": "Partial Payment / Deposit",
+        "unknown_supplier": "New Vendor - Not Verified",
         "no_trusted_iban": "No Saved Bank Account",
         "bank_change_announced": "Bank Account Change Request",
         "hidden_text": "Hidden Text Found",
@@ -816,17 +824,26 @@ def create_app(
         overdue_filter = (request.args.get("overdue") or "").strip()
         issue_date_filter = (request.args.get("issue_date") or "").strip()
 
-        needs_review_statuses = {"FLAGGED", "NEEDS_CLARIFICATION", "FAILED"}
+        needs_review_statuses = {"FLAGGED", "NEEDS_CLARIFICATION", "FAILED", "ON_HOLD", "AWAITING_SUPPLIER"}
         approved_group_statuses = {"APPROVED", "APPROVED_FOR_PAYMENT"}
 
-        # Compute payment verification once per approved doc so counts and filters match strictly.
+        # Compute payment verification once per approved doc and new-vendor badge for Ready to Pay.
         for d in all_docs:
             st = d["status"]
             d["payment_verified"] = False
+            d["is_new_vendor"] = False
             if st in approved_group_statuses:
                 full = get_document(cfg.db_path, d["id"])
                 if full is not None:
                     d["payment_verified"] = is_payment_verified(full, cfg.outbox_dir)
+            elif st == "PENDING_APPROVAL":
+                full = get_document(cfg.db_path, d["id"])
+                if full is not None:
+                    c_data = json.loads(full["checks_json"]) if full.get("checks_json") else {}
+                    d["is_new_vendor"] = bool(c_data.get("is_new_vendor")) or any(
+                        f.get("code") == "unknown_supplier" and not f.get("resolved")
+                        for f in (full.get("findings") or [])
+                    )
 
         # Every document belongs to EXACTLY ONE status tab (plus All).
         # Suggested actions (e.g. proposed REJECT / FLAG_AS_SUSPICIOUS) stay in Needs Review
@@ -958,6 +975,7 @@ def create_app(
             "PENDING_APPROVAL": 0,
             "FLAGGED": 0,
             "NEEDS_CLARIFICATION": 0,
+            "REJECTED": 0,
             "FAILED": 0,
         }
         last_doc_id: int | None = None
@@ -1002,10 +1020,11 @@ def create_app(
         parts: list[str] = []
         if summary_counts["PENDING_APPROVAL"]:
             parts.append(f"{summary_counts['PENDING_APPROVAL']} Ready to Pay")
-        if summary_counts["FLAGGED"]:
-            parts.append(f"{summary_counts['FLAGGED']} Needs Review")
-        if summary_counts["NEEDS_CLARIFICATION"]:
-            parts.append(f"{summary_counts['NEEDS_CLARIFICATION']} Waiting for Supplier")
+        needs_review_upload = summary_counts["FLAGGED"] + summary_counts["NEEDS_CLARIFICATION"]
+        if needs_review_upload:
+            parts.append(f"{needs_review_upload} Needs Review")
+        if summary_counts["REJECTED"]:
+            parts.append(f"{summary_counts['REJECTED']} Rejected")
         if summary_counts["FAILED"]:
             parts.append(f"{summary_counts['FAILED']} Failed")
 
@@ -1130,6 +1149,10 @@ def create_app(
             f.get("code") == "unknown_supplier" and not f.get("resolved")
             for f in masked_findings
         )
+        is_new_vendor = bool(
+            doc.get("status") == "PENDING_APPROVAL"
+            and (checks_data.get("is_new_vendor") or has_unknown_supplier)
+        )
 
         # Full editable values for the always-available Edit form (IBAN kept blank/masked so raw IBAN never leaks!).
         raw_vals = extract_all_editable_values(doc)
@@ -1175,6 +1198,7 @@ def create_app(
             preview_page=preview_page,
             has_iban_change_flow=has_iban_change_flow,
             has_unknown_supplier=has_unknown_supplier,
+            is_new_vendor=is_new_vendor,
             iban_field_label=iban_field_label,
             old_trusted_iban_masked=old_trusted_iban_masked,
             verified_iban_masked=mask_iban(verified_iban) if verified_iban else None,
@@ -1519,6 +1543,37 @@ def create_app(
                 msg += f" Status is now {_short_status(rch['new_status'])}."
             flash(mask_ibans_in_text(msg), "success")
         except ApprovalError as exc:
+            flash(_safe_error_text(exc, cfg), "error")
+        return redirect(url_for("document_detail", doc_id=doc_id))
+
+    @app.route("/documents/<int:doc_id>/verify-and-approve", methods=["POST"])
+    @_require_approver
+    def action_verify_and_approve(doc_id: int):
+        """Server-enforced flow: verify a new vendor via trusted contact, save it, then approve payment."""
+        email = (request.form.get("email") or "").strip()
+        phone = (request.form.get("phone") or "").strip() or None
+        note = (request.form.get("note") or "").strip()
+        confirm = request.form.get("confirm_trusted_contact") == "1"
+        try:
+            res = verify_new_vendor_and_approve(
+                cfg.db_path,
+                doc_id,
+                email=email,
+                phone=phone,
+                note=note,
+                confirm_trusted_contact=confirm,
+                user=session["user"],
+                outbox_dir=cfg.outbox_dir,
+                hold_dir=cfg.hold_dir,
+            )
+            flash(
+                mask_ibans_in_text(
+                    f"Verified & saved {res['supplier']['name']} ({res['supplier']['iban_masked']}), "
+                    "and created mock payment instruction (Paid)."
+                ),
+                "success",
+            )
+        except (ApprovalError, ExecutionRefusedError, ExecutionFailedError) as exc:
             flash(_safe_error_text(exc, cfg), "error")
         return redirect(url_for("document_detail", doc_id=doc_id))
 

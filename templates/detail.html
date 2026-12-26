@@ -44,6 +44,9 @@
         {% endif %}
       {% elif doc.status == 'PENDING_APPROVAL' %}
         <span class="badge badge-ready"><span class="badge-dot" aria-hidden="true"></span>Ready to Pay</span>
+        {% if is_new_vendor %}
+        <span class="badge badge-waiting">New Vendor - Not Verified</span>
+        {% endif %}
       {% elif doc.status == 'REJECTED' %}
         <span class="badge badge-rejected"><span class="badge-dot" aria-hidden="true"></span>Rejected</span>
       {% elif doc.status == 'ON_HOLD' %}
@@ -156,18 +159,52 @@
       </div>
       {% endif %}
 
+      {% if is_new_vendor %}
+      <div class="soft-alert soft-alert-amber mb-1">
+        <strong>New Vendor - Not Verified.</strong>
+        Confirm <strong>{{ doc.supplier_name }}</strong> and their IBAN (<strong>{{ doc.extracted_iban_masked }}</strong>) using a trusted contact before approving. The vendor will only be saved after you verify below.
+      </div>
+      <form method="post" action="{{ url_for('action_verify_and_approve', doc_id=doc.id) }}" class="mb-1">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="edit-grid mb-1">
+          <div>
+            <label for="nv_email">Trusted Email (required)</label>
+            <input class="full-width" id="nv_email" name="email" type="text" placeholder="accounts@vendor.example" required>
+          </div>
+          <div>
+            <label for="nv_phone">Trusted Phone (optional)</label>
+            <input class="full-width" id="nv_phone" name="phone" type="text" placeholder="+31-20-000-0000">
+          </div>
+        </div>
+        <div class="mb-1">
+          <label for="nv_note">How it was checked (required)</label>
+          <input class="full-width" id="nv_note" name="note" type="text" placeholder="e.g., Called number from official registry and confirmed IBAN" required>
+        </div>
+        <label class="confirm-check mb-1">
+          <input type="checkbox" name="confirm_trusted_contact" value="1" required>
+          <span>I confirmed this vendor and IBAN using a trusted contact (not just the invoice).</span>
+        </label>
+        <button class="btn btn-primary" type="submit">Verify New Vendor &amp; Approve</button>
+      </form>
+      {% endif %}
+
+      {% if doc.status in ('REJECTED', 'ON_HOLD', 'AWAITING_SUPPLIER') %}
+      <form method="post" action="{{ url_for('action_reopen', doc_id=doc.id) }}" class="mb-1">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="mb-1">
+          <label for="reopen_reason">Reopen &amp; recheck (written reason required — reruns all checks)</label>
+          <input class="full-width" id="reopen_reason" name="reason" type="text" placeholder="Why should this bill be checked again?" required>
+        </div>
+        <button class="btn" type="submit">Reopen &amp; Recheck</button>
+      </form>
+      {% endif %}
+
       <form method="post" action="{{ url_for('action_decide', doc_id=doc.id) }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="mb-1">
           <label for="decide_reason">Reason {% if has_check_warnings %}(required){% else %}(optional for approval){% endif %}</label>
           <input class="full-width" id="decide_reason" name="reason" type="text" placeholder="Short note for your decision" {% if has_check_warnings %}required{% endif %}>
         </div>
-        {% if (failed_checks or skipped_checks or doc.status != 'PENDING_APPROVAL') and not payment_hard_blocks %}
-        <label class="confirm-check mb-1">
-          <input type="checkbox" name="confirm_override" value="1">
-          <span>Second confirmation: I reviewed the failed/skipped checks above and approve overriding them.</span>
-        </label>
-        {% endif %}
         {% if payment_file_exists %}
         <label class="confirm-check mb-1">
           <input type="checkbox" name="confirm_replace_payment" value="1" required>
@@ -175,10 +212,8 @@
         </label>
         {% endif %}
         <div class="decision-actions">
-          {% if not payment_hard_blocks %}
-          <button class="btn btn-primary" type="submit" name="action" value="APPROVE_FOR_PAYMENT">
-            {{ 'Approve Anyway' if (failed_checks or skipped_checks or doc.status != 'PENDING_APPROVAL') else 'Approve' }}
-          </button>
+          {% if doc.status == 'PENDING_APPROVAL' and not payment_hard_blocks and not is_new_vendor %}
+          <button class="btn btn-primary" type="submit" name="action" value="APPROVE_FOR_PAYMENT">Approve</button>
           {% endif %}
           <button class="btn" type="submit" name="action" value="ASK_SUPPLIER">Message Supplier</button>
           <button class="btn" type="submit" name="action" value="FLAG_AS_SUSPICIOUS">Put on Hold</button>

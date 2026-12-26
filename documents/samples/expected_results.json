@@ -52,7 +52,7 @@
     {
       "filename": "03_duplicate_supplier_a.pdf",
       "document_type": "invoice",
-      "expected_status": "FLAGGED",
+      "expected_status": "REJECTED",
       "expected_action": "REJECT",
       "expected_overdue": false,
       "key_values": {

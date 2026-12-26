@@ -41,7 +41,7 @@ def test_action_priority_highest_wins() -> None:
     )
     prop = propose_action(ext, summary)
     assert prop.proposed_action == "REJECT"
-    assert prop.status == "FLAGGED"
+    assert prop.status == "REJECTED"
     assert prop.confidence == "Low"
 
 
@@ -85,10 +85,11 @@ def test_approval_rules_double_approval_and_override(
     with pytest.raises(ApprovalError, match="already decided"):
         approve_document(seeded_db, r1["document_id"], user="Bob", outbox_dir=outbox, hold_dir=hold)
 
-    # Duplicate #3 -> FLAGGED, REJECT
+    # Duplicate #3 -> REJECTED, REJECT (cannot be paid without reopening)
     r3 = process_document(samples_dir / "03_duplicate_supplier_a.pdf", db_path=seeded_db, extractor=fake, as_of=as_of)
+    assert r3["status"] == "REJECTED"
     assert r3["proposed_action"] == "REJECT"
-    with pytest.raises(ApprovalError, match="PENDING_APPROVAL"):
+    with pytest.raises(ApprovalError, match="Rejected bill cannot be paid"):
         override_document(
             seeded_db, r3["document_id"], action="APPROVE_FOR_PAYMENT", user="Alice", reason="ignore", outbox_dir=outbox, hold_dir=hold
         )

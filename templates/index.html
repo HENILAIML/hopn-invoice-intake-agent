@@ -35,7 +35,7 @@
   {% endif %}
 </div>
 
-<!-- 8 mutually exclusive status tabs: each document appears in All and its ONE current status -->
+<!-- 5 mutually exclusive status tabs + All: each document appears in All and its ONE current status -->
 <nav class="summary-bar" aria-label="Status tabs">
   <a class="pill-tab {% if not status_filter and overdue_filter != '1' %}is-active{% endif %}" href="{{ url_for('index') }}">
     All <span class="pill-count">{{ counts.total }}</span>
@@ -45,17 +45,13 @@
     <span class="pill-dot dot-ready" aria-hidden="true"></span>
     Ready to Pay <span class="pill-count">{{ counts.PENDING_APPROVAL }}</span>
   </a>
-  <a class="pill-tab pill-review {% if status_filter in ('NEEDS_REVIEW', 'NEEDS_CLARIFICATION', 'FLAGGED', 'FAILED') %}is-active{% endif %}" href="{{ url_for('index', status='NEEDS_REVIEW') }}">
+  <a class="pill-tab pill-review {% if status_filter in ('NEEDS_REVIEW', 'NEEDS_CLARIFICATION', 'FLAGGED', 'FAILED', 'ON_HOLD', 'AWAITING_SUPPLIER') %}is-active{% endif %}" href="{{ url_for('index', status='NEEDS_REVIEW') }}">
     <span class="pill-dot dot-review" aria-hidden="true"></span>
     Needs Review <span class="pill-count">{{ counts.NEEDS_REVIEW }}</span>
   </a>
-  <a class="pill-tab pill-hold {% if status_filter == 'ON_HOLD' %}is-active{% endif %}" href="{{ url_for('index', status='ON_HOLD') }}">
-    <span class="pill-dot dot-hold" aria-hidden="true"></span>
-    On Hold <span class="pill-count">{{ counts.ON_HOLD }}</span>
-  </a>
-  <a class="pill-tab pill-waiting {% if status_filter == 'AWAITING_SUPPLIER' %}is-active{% endif %}" href="{{ url_for('index', status='AWAITING_SUPPLIER') }}">
-    <span class="pill-dot dot-waiting" aria-hidden="true"></span>
-    Waiting for Supplier <span class="pill-count">{{ counts.AWAITING_SUPPLIER }}</span>
+  <a class="pill-tab pill-rejected {% if status_filter == 'REJECTED' %}is-active{% endif %}" href="{{ url_for('index', status='REJECTED') }}">
+    <span class="pill-dot dot-rejected" aria-hidden="true"></span>
+    Rejected <span class="pill-count">{{ counts.REJECTED }}</span>
   </a>
   <span class="summary-sep" aria-hidden="true"></span>
   <a class="pill-tab pill-approved {% if status_filter in ('APPROVED', 'APPROVED_FOR_PAYMENT') %}is-active{% endif %}" href="{{ url_for('index', status='APPROVED') }}">
@@ -65,10 +61,6 @@
   <a class="pill-tab pill-paid {% if status_filter == 'PAID' %}is-active{% endif %}" href="{{ url_for('index', status='PAID') }}">
     <span class="pill-dot dot-paid" aria-hidden="true"></span>
     Paid <span class="pill-count">{{ counts.PAID }}</span>
-  </a>
-  <a class="pill-tab pill-rejected {% if status_filter == 'REJECTED' %}is-active{% endif %}" href="{{ url_for('index', status='REJECTED') }}">
-    <span class="pill-dot dot-rejected" aria-hidden="true"></span>
-    Rejected <span class="pill-count">{{ counts.REJECTED }}</span>
   </a>
 </nav>
 
@@ -265,6 +257,9 @@
           <td>
             <span class="doc-title">{{ (d.display_name or d.filename)|short_filename }}</span>
             <span class="doc-file">{{ d.document_type|short_type }} &middot; {{ d.display_name or d.filename }}</span>
+            {% if d.proposal_reason %}
+            <span class="doc-file">{{ d.proposal_reason|plain_english }}</span>
+            {% endif %}
           </td>
           <td>{{ d.supplier_name or '-' }}</td>
           <td class="mono tabular muted">{{ d.invoice_date_iso or '-' }}</td>
@@ -291,6 +286,9 @@
               <span class="badge badge-ready badge-pulse">
                 <span class="badge-dot" aria-hidden="true"></span>Ready to Pay
               </span>
+              {% if d.is_new_vendor %}
+              <span class="badge badge-waiting" title="New vendor with valid unused IBAN — verify via a trusted contact before paying">New Vendor - Not Verified</span>
+              {% endif %}
             {% elif d.status == 'REJECTED' %}
               <span class="badge badge-rejected">
                 <span class="badge-dot" aria-hidden="true"></span>Rejected

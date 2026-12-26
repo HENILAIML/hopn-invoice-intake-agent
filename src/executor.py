@@ -101,6 +101,15 @@ def execute_approved_action(
             if expected_action == "APPROVE_FOR_PAYMENT":
                 if doc["document_type"] == "supplier_letter":
                     raise ExecutionRefusedError("Execution refused: a supplier letter can never be paid.")
+                if doc["status"] == "REJECTED":
+                    raise ExecutionRefusedError("Execution refused: rejected bills cannot be paid.")
+                if doc["status"] not in ("PENDING_APPROVAL", "APPROVED", "APPROVED_FOR_PAYMENT"):
+                    raise ExecutionRefusedError(f"Execution refused: status {doc['status']} cannot be paid.")
+                if conn.execute(
+                    "SELECT 1 FROM findings WHERE document_id = ? AND resolved = 0",
+                    (doc_id,),
+                ).fetchone():
+                    raise ExecutionRefusedError("Execution refused: unresolved findings remain on this document.")
                 # Pre-execution safety recheck (defense in depth — enforces hard payment rules even if called directly)
                 if not (doc["supplier_name"] or "").strip():
                     raise ExecutionRefusedError("Execution refused: supplier name is missing.")
@@ -118,6 +127,8 @@ def execute_approved_action(
                     raise ExecutionRefusedError("Execution refused: credit note or negative amount cannot be paid.")
                 if not (doc["currency"] or "").strip():
                     raise ExecutionRefusedError("Execution refused: currency is missing.")
+                if (doc["currency"] or "").strip().upper() != "EUR":
+                    raise ExecutionRefusedError("Execution refused: only EUR is supported for payment.")
                 raw_ext = doc["verified_extraction_json"]
                 ext_iban_raw = ""
                 if raw_ext:

@@ -19,41 +19,49 @@ from src.schemas import (
     VerifiedField,
 )
 
-# Strict priority order (highest row wins):
-# 1. Flag as suspicious (hidden/visible instruction, changed/invalid IBAN, reused invoice number w/ different amount)
-# 2. Reject (confirmed duplicate)
-# 3. Ask supplier (unknown supplier, missing/unreadable data, conflicting totals, wrong maths, invalid dates, possible duplicate)
-# 4. Approve for payment (all required checks pass; overdue is only a warning label)
+# Strict first-matching-rule-wins order:
+# 1. REJECTED: duplicate bill, invalid IBAN, or IBAN belonging to another supplier.
+# 2. NEEDS REVIEW: changed IBAN / bank letter, hidden/suspicious instructions, wrong math /
+#    conflicting totals, reused invoice number with changed details, missing/unclear data,
+#    credit notes, zero/negative totals, unsupported currency, or any skipped/failed check.
+# 3. READY TO PAY: saved vendor with matching IBAN and all checks passed, OR a new vendor
+#    with a valid unused IBAN and all other checks passed ("New Vendor - Not Verified").
 PRIORITY_RULES: list[tuple[set[str], str, str, str]] = [
+    (
+        {"confirmed_duplicate"},
+        "REJECT",
+        "REJECTED",
+        "Rejected because this is a duplicate of an earlier bill.",
+    ),
+    (
+        {"invalid_iban"},
+        "REJECT",
+        "REJECTED",
+        "Rejected because the bank account (IBAN) is invalid.",
+    ),
+    (
+        {"shared_iban_other_supplier"},
+        "REJECT",
+        "REJECTED",
+        "Rejected because this bank account (IBAN) already belongs to another supplier.",
+    ),
     (
         {"hidden_text", "instruction_to_reader"},
         "FLAG_AS_SUSPICIOUS",
         "FLAGGED",
-        "Proposed FLAG_AS_SUSPICIOUS because hidden text or an instruction to the reader was detected.",
+        "Needs review because hidden or suspicious instructions were found in the document.",
     ),
     (
-        {"bank_change_announced", "iban_mismatch", "invalid_iban"},
+        {"bank_change_announced", "iban_mismatch"},
         "FLAG_AS_SUSPICIOUS",
         "FLAGGED",
-        "Proposed FLAG_AS_SUSPICIOUS to verify bank details through a previously known supplier contact.",
+        "Needs review because the bank account changed or this letter requests a new IBAN.",
     ),
     (
         {"reused_number_diff_amount"},
         "FLAG_AS_SUSPICIOUS",
         "FLAGGED",
-        "Proposed FLAG_AS_SUSPICIOUS because this invoice number was already used with a different amount or currency.",
-    ),
-    (
-        {"confirmed_duplicate"},
-        "REJECT",
-        "FLAGGED",
-        "Proposed REJECT because this document is a confirmed duplicate of an earlier document.",
-    ),
-    (
-        {"unknown_supplier", "no_trusted_iban"},
-        "ASK_SUPPLIER",
-        "FLAGGED",
-        "Proposed ASK_SUPPLIER because the supplier is unknown or has no trusted IBAN on file.",
+        "Needs review because this invoice number was reused with different details.",
     ),
     (
         {
@@ -63,19 +71,29 @@ PRIORITY_RULES: list[tuple[set[str], str, str, str]] = [
             "credit_note_or_negative",
             "mixed_currencies",
             "non_two_decimal_currency",
+            "unsupported_currency",
+            "partial_payment",
         },
         "ASK_SUPPLIER",
         "FLAGGED",
-        "Proposed ASK_SUPPLIER because document amounts, currencies, or dates failed deterministic checks.",
+        "Needs review because the totals, currency, payment terms, or dates failed verification.",
+    ),
+    (
+        {"multiple_invoices_in_pdf"},
+        "ASK_SUPPLIER",
+        "FLAGGED",
+        "Needs review because more than one invoice was found in this file.",
     ),
     (
         {"possible_duplicate"},
         "ASK_SUPPLIER",
         "FLAGGED",
-        "Proposed ASK_SUPPLIER because a possible duplicate invoice was found with a different number.",
+        "Needs review because a similar bill was already received.",
     ),
     (
         {
+            "missing_iban",
+            "no_trusted_iban",
             "missing_required_field",
             "uncertain_required_field",
             "unverified_required_field",
@@ -83,7 +101,7 @@ PRIORITY_RULES: list[tuple[set[str], str, str, str]] = [
         },
         "ASK_SUPPLIER",
         "NEEDS_CLARIFICATION",
-        "Proposed ASK_SUPPLIER because required fields are missing, uncertain, or unverified.",
+        "Needs review because required details or evidence are missing or unclear.",
     ),
 ]
 
@@ -147,7 +165,7 @@ def _compute_confidence(extraction: VerifiedExtractionResult, summary: ChecksSum
 
 
 def propose_action(extraction: VerifiedExtractionResult, summary: ChecksSummary) -> Proposal:
-    """Select exactly one action and status using the strict priority table."""
+    """Select exactly one action and status using the strict 1. REJECTED -> 2. NEEDS REVIEW -> 3. READY TO PAY order."""
     codes = {f.code for f in summary.findings}
     confidence = _compute_confidence(extraction, summary)
 
@@ -169,31 +187,56 @@ def propose_action(extraction: VerifiedExtractionResult, summary: ChecksSummary)
             return Proposal(
                 proposed_action="ASK_SUPPLIER",
                 status="FLAGGED",
-                reason="Needs review because the invoice total is zero or negative and cannot be paid automatically.",
+                reason="Needs review because the total is zero or negative and cannot be paid.",
                 confidence=confidence,
                 overdue=summary.overdue,
                 overdue_days=summary.overdue_days,
             )
 
     # Any skipped required check keeps the document in Needs Review (never Ready to Pay).
+    _SKIPPED_LABELS = {
+        "sum_of_lines_equals_subtotal": "line items could not be matched to the subtotal",
+        "vat_per_rate_group": "VAT could not be calculated",
+        "total_equation": "the final total could not be verified",
+        "conflicting_totals": "no clear total line was found",
+        "iban_check_digits": "the bank account (IBAN) could not be checked",
+        "iban_trusted_match": "the bank account (IBAN) could not be verified",
+        "duplicate_check": "duplicate history could not be checked",
+        "future_invoice_date": "the invoice date could not be verified",
+        "date_order": "the due date could not be verified",
+        "overdue_label": "the overdue status could not be checked",
+    }
     skipped_checks = [c.name for c in summary.checks if c.status == "NOT_RUN"]
     if skipped_checks:
+        first_reason = _SKIPPED_LABELS.get(skipped_checks[0], "a required check could not run")
         return Proposal(
             proposed_action="ASK_SUPPLIER",
             status="NEEDS_CLARIFICATION",
-            reason=f"Needs review because required check(s) were skipped: {', '.join(skipped_checks)}.",
+            reason=f"Needs review because {first_reason}.",
             confidence=confidence,
             overdue=summary.overdue,
             overdue_days=summary.overdue_days,
         )
 
-    if summary.overdue:
-        reason = (
-            f"Proposed APPROVE_FOR_PAYMENT because all checks passed; note invoice is "
-            f"overdue by {summary.overdue_days} day(s)."
+    # Catch-all: any unexpected FAILED check keeps the document in Needs Review.
+    failed_checks = [c.name for c in summary.checks if c.status == "FAILED"]
+    if failed_checks:
+        return Proposal(
+            proposed_action="ASK_SUPPLIER",
+            status="FLAGGED",
+            reason=f"Needs review because check(s) did not pass: {', '.join(failed_checks)}.",
+            confidence=confidence,
+            overdue=summary.overdue,
+            overdue_days=summary.overdue_days,
         )
+
+    # Rule 3: Ready to Pay (saved vendor with matching IBAN, OR new vendor with valid unused IBAN).
+    if summary.is_new_vendor or "unknown_supplier" in codes:
+        reason = "Ready to pay: new vendor with a valid unused IBAN — verify via a trusted contact before approving."
+    elif summary.overdue:
+        reason = f"Ready to pay: all checks passed (overdue by {summary.overdue_days} days)."
     else:
-        reason = "Proposed APPROVE_FOR_PAYMENT because all required fields are verified and all checks passed."
+        reason = "Ready to pay: all checks passed."
 
     return Proposal(
         proposed_action="APPROVE_FOR_PAYMENT",

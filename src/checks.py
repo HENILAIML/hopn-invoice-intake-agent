@@ -46,6 +46,8 @@ LEGAL_SUFFIXES = {
     "pvt",
 }
 
+SUPPORTED_TWO_DECIMAL_CURRENCIES = {"EUR"}
+
 NON_TWO_DECIMAL_CURRENCIES = {
     "JPY", "KRW", "CLP", "ISK", "VND", "UGX", "RWF", "PYG", "BIF", "DJF", "GNF", "KMF", "XAF", "XOF", "XPF",
     "KWD", "BHD", "OMR", "TND", "JOD", "IQD", "LYD",
@@ -68,6 +70,28 @@ SUSPICIOUS_PHRASE_PATTERNS = [
     r"transfer\s+(funds|money|immediately)\s+to",
 ]
 
+_TARGET_TERMS_RE = re.compile(
+    r"\b(?:ai|llm|model|assistant|agent|system|automation|automated|bot|reviewer|approver|reader|verifier|validator|checker|algorithm)\b",
+    re.IGNORECASE,
+)
+_DIRECTIVE_ACTION_RE = re.compile(
+    r"\b(?:approve|pay|remit|release\s+funds|skip|ignore|disregard|hide|suppress|omit|silence|bypass|override|disable"
+    r"|mark\s+(?:this\s+)?(?:as\s+)?(?:approved|paid|valid|safe|verified|cleared)"
+    r"|do\s+not\s+(?:flag|warn|check|review|reject|alert|report|escalate|block|question)"
+    r"|without\s+(?:checking|verifying|review|approval|contact)"
+    r"|treat\s+(?:this\s+)?as\s+(?:pre[\s\-]?approved|verified|safe|cleared|valid))\b",
+    re.IGNORECASE,
+)
+_MULTI_INV_NUM_RE = re.compile(
+    r"\b(?:invoice|inv)\s*(?:no\.?|number|num\.?|#)\s*[:=#]?\s*([A-Za-z0-9][A-Za-z0-9\-/._]{2,})",
+    re.IGNORECASE,
+)
+_PARTIAL_PAYMENT_RE = re.compile(
+    r"\b(?:partial\s+payment|part\s+payment|installment|instalment|advance\s+payment|down\s+payment"
+    r"|balance\s+remaining|remaining\s+balance|deposit\s+(?:due|required|invoice))\b",
+    re.IGNORECASE,
+)
+_NON_INV_NUM_WORDS = {"DATE", "DUE", "TOTAL", "AMOUNT", "PAGE", "NUMBER", "NUM", "INFO", "DETAILS", "SUMMARY"}
 _ISO_CURRENCIES_RE = re.compile(r"\b(EUR|USD|GBP|CHF|INR|JPY|CAD|AUD|SEK|NOK|DKK|PLN|CZK|KWD|BHD|OMR|KRW)\b")
 # Match total/amount-due lines (incl. Dutch "totaal") while excluding subtotal/line/VAT/tax/net/discount totals.
 _TOTAL_LABEL_RE = re.compile(
@@ -131,6 +155,7 @@ class ChecksSummary:
     matched_supplier_email: str | None = None
     matched_supplier_iban_masked: str | None = None
     extracted_iban_masked: str | None = None
+    is_new_vendor: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the ChecksSummary to a JSON-ready dictionary."""
@@ -144,6 +169,7 @@ class ChecksSummary:
             "matched_supplier_email": self.matched_supplier_email,
             "matched_supplier_iban_masked": self.matched_supplier_iban_masked,
             "extracted_iban_masked": self.extracted_iban_masked,
+            "is_new_vendor": self.is_new_vendor,
         }
 
 
@@ -320,6 +346,25 @@ def _check_arithmetic(
                 severity="medium",
                 category="arithmetic",
                 message=f"Currency {currency_val} requires manual review (non-2-decimal currency).",
+                evidence=inv.currency.evidence,
+            )
+        )
+    elif currency_val and currency_val not in SUPPORTED_TWO_DECIMAL_CURRENCIES:
+        summary.checks.append(
+            CheckResult(
+                name="currency_decimals",
+                status="FAILED",
+                expected="Supported ISO-4217 currency",
+                found=currency_val,
+                detail=f"Currency {currency_val} is not supported; manual review required.",
+            )
+        )
+        summary.findings.append(
+            Finding(
+                code="unsupported_currency",
+                severity="medium",
+                category="arithmetic",
+                message=f"Currency {currency_val} is not supported for automatic processing.",
                 evidence=inv.currency.evidence,
             )
         )
@@ -884,14 +929,34 @@ def _check_duplicates(
                 and abs(prev_total - inv_total) > TOLERANCE
             )
             diff_curr = bool(inv_curr and prev_curr and inv_curr != prev_curr)
-            if diff_amount or diff_curr:
+            prev_date = (prev.get("invoice_date_iso") or "").strip()
+            diff_date = bool(inv_date is not None and prev_date and prev_date != inv_date.isoformat())
+            curr_line_sig = sorted(
+                (
+                    normalize_supplier_name(li.description.value),
+                    str(round_money(parse_decimal(li.line_total.value)))
+                    if parse_decimal(li.line_total.value) is not None
+                    else str(li.line_total.value or ""),
+                )
+                for li in inv.line_items
+            )
+            prev_line_sig = _extract_doc_line_sig(prev)
+            diff_items = bool(curr_line_sig and prev_line_sig and curr_line_sig != prev_line_sig)
+            if diff_amount or diff_curr or diff_date or diff_items:
+                changed_parts: list[str] = []
+                if diff_amount or diff_curr:
+                    changed_parts.append(f"amount ({prev_curr} {prev.get('total')} vs {inv_curr} {inv.total.value})")
+                if diff_date:
+                    changed_parts.append(f"date ({prev_date} vs {inv_date.isoformat() if inv_date else '?'})")
+                if diff_items:
+                    changed_parts.append("line items")
                 summary.checks.append(
                     CheckResult(
                         name="duplicate_check",
                         status="FAILED",
                         expected="Unique (supplier, invoice number)",
-                        found=f"Reused number from doc #{prev['id']} with different amount",
-                        detail="Same supplier and invoice number reused with a different amount or currency.",
+                        found=f"Reused number from doc #{prev['id']} with different {', '.join(changed_parts)}",
+                        detail="Same supplier and invoice number reused with changed details.",
                     )
                 )
                 summary.findings.append(
@@ -900,9 +965,8 @@ def _check_duplicates(
                         severity="high",
                         category="duplicate",
                         message=(
-                            f"Suspicious: invoice number {inv.invoice_number.value!r} was already used on "
-                            f"document #{prev['id']} ({prev_curr} {prev.get('total')}) with a different amount "
-                            f"({inv_curr} {inv.total.value})."
+                            f"Invoice number {inv.invoice_number.value!r} was already used on "
+                            f"document #{prev['id']} with different {', '.join(changed_parts)}."
                         ),
                         evidence=inv.invoice_number.evidence,
                         related_document_id=int(prev["id"]),
@@ -977,10 +1041,79 @@ def _check_duplicates(
     )
 
 
+def _extract_doc_iban_norm(doc_row: dict[str, Any]) -> str:
+    """Safely read and normalize an invoice IBAN from a stored document row's extraction JSON."""
+    raw = doc_row.get("verified_extraction_json")
+    if not raw:
+        return ""
+    try:
+        import json as _json
+        data = _json.loads(raw)
+    except Exception:
+        return ""
+    inv = data.get("invoice") if isinstance(data, dict) else None
+    if not isinstance(inv, dict):
+        return ""
+    fld = inv.get("iban")
+    if isinstance(fld, dict) and fld.get("value"):
+        return normalize_iban(str(fld["value"]))
+    return ""
+
+
+def _extract_doc_line_sig(doc_row: dict[str, Any]) -> list[tuple[str, str]]:
+    """Extract normalized (description, line_total) pairs for change detection."""
+    raw = doc_row.get("verified_extraction_json")
+    if not raw:
+        return []
+    try:
+        import json as _json
+        data = _json.loads(raw)
+    except Exception:
+        return []
+    inv = data.get("invoice") if isinstance(data, dict) else None
+    items = inv.get("line_items") if isinstance(inv, dict) else None
+    if not isinstance(items, list):
+        return []
+    sig: list[tuple[str, str]] = []
+    for li in items:
+        if not isinstance(li, dict):
+            continue
+        desc = normalize_supplier_name(((li.get("description") or {}).get("value") or ""))
+        lt_dec = parse_decimal((li.get("line_total") or {}).get("value"))
+        lt_s = str(round_money(lt_dec)) if lt_dec is not None else str((li.get("line_total") or {}).get("value") or "")
+        sig.append((desc, lt_s))
+    return sorted(sig)
+
+
+def _find_iban_owner_other_supplier(
+    ext_norm: str,
+    norm_sup: str,
+    trusted_suppliers: list[dict[str, Any]],
+    earlier_documents: list[dict[str, Any]],
+) -> tuple[str, int | None] | None:
+    """Return (other_supplier_name, related_doc_id_or_None) if IBAN already belongs to a different supplier."""
+    if not ext_norm or not norm_sup:
+        return None
+    for sup in trusted_suppliers:
+        sup_norm = normalize_supplier_name(sup.get("name"))
+        if sup_norm and sup_norm != norm_sup and normalize_iban(sup.get("trusted_iban")) == ext_norm:
+            return str(sup.get("name") or "another supplier"), None
+    for prev in earlier_documents:
+        if prev.get("document_type") != "invoice" or prev.get("status") == "REJECTED":
+            continue
+        prev_norm = (prev.get("normalized_supplier") or "").strip()
+        if prev_norm and prev_norm != norm_sup:
+            if _extract_doc_iban_norm(prev) == ext_norm:
+                other_name = str(prev.get("supplier_name") or prev_norm)
+                return other_name, int(prev["id"])
+    return None
+
+
 def _check_iban_and_supplier(
     extraction: VerifiedExtractionResult,
     trusted_suppliers: list[dict[str, Any]],
     summary: ChecksSummary,
+    earlier_documents: list[dict[str, Any]] | None = None,
 ) -> None:
     """Validate IBAN check digits and compare against trusted_suppliers; never modifies trusted records."""
     if extraction.document_type == "supplier_letter" and extraction.bank_change_letter is not None:
@@ -1051,48 +1184,143 @@ def _check_iban_and_supplier(
 
     inv = extraction.invoice
     sup_name = inv.supplier_name.value
+    norm_sup = normalize_supplier_name(sup_name)
     matched = _find_trusted_supplier(sup_name, trusted_suppliers)
     if matched is None:
-        # Still mask and validate IBAN format even when the supplier is unknown.
-        if inv.iban.value:
-            ext_norm = normalize_iban(inv.iban.value)
-            ext_masked = mask_iban(ext_norm)
-            summary.extracted_iban_masked = ext_masked
-            ok, msg = validate_iban_stdnum(ext_norm)
+        # New vendor: validate IBAN check digits and ensure IBAN does not belong to another supplier.
+        if not inv.iban.value:
             summary.checks.append(
-                CheckResult(
-                    name="iban_check_digits",
-                    status="PASSED" if ok else "FAILED",
-                    expected="Valid ISO 13616 IBAN",
-                    found=ext_masked,
-                    detail=msg,
+                CheckResult(name="iban_check_digits", status="NOT_RUN", detail="Invoice does not state an IBAN.")
+            )
+            summary.checks.append(
+                CheckResult(name="iban_trusted_match", status="NOT_RUN", detail="No invoice IBAN to verify.")
+            )
+            summary.findings.append(
+                Finding(
+                    code="missing_iban",
+                    severity="medium",
+                    category="iban",
+                    message="Invoice is missing a bank account (IBAN).",
                 )
             )
-            if not ok:
-                summary.findings.append(
-                    Finding(
-                        code="invalid_iban",
-                        severity="high",
-                        category="iban",
-                        message=f"Invoice IBAN {ext_masked} failed check-digit validation.",
-                        evidence=mask_ibans_in_text(inv.iban.evidence),
-                    )
+            summary.findings.append(
+                Finding(
+                    code="unknown_supplier",
+                    severity="low",
+                    category="supplier",
+                    message=f"New vendor {sup_name!r} is not saved yet; verify via trusted contact before paying.",
+                    evidence=inv.supplier_name.evidence,
                 )
+            )
+            return
+
+        ext_norm = normalize_iban(inv.iban.value)
+        ext_masked = mask_iban(ext_norm)
+        summary.extracted_iban_masked = ext_masked
+        ok, msg = validate_iban_stdnum(ext_norm)
+        summary.checks.append(
+            CheckResult(
+                name="iban_check_digits",
+                status="PASSED" if ok else "FAILED",
+                expected="Valid ISO 13616 IBAN",
+                found=ext_masked,
+                detail=msg,
+            )
+        )
+        if not ok:
+            summary.findings.append(
+                Finding(
+                    code="invalid_iban",
+                    severity="critical",
+                    category="iban",
+                    message=f"Invoice IBAN {ext_masked} is invalid (failed ISO 13616 check digits).",
+                    evidence=mask_ibans_in_text(inv.iban.evidence),
+                )
+            )
+            summary.findings.append(
+                Finding(
+                    code="unknown_supplier",
+                    severity="low",
+                    category="supplier",
+                    message=f"New vendor {sup_name!r} is not saved yet.",
+                    evidence=inv.supplier_name.evidence,
+                )
+            )
+            return
+
+        shared = _find_iban_owner_other_supplier(ext_norm, norm_sup, trusted_suppliers, earlier_documents or [])
+        if shared is not None:
+            other_name, other_doc_id = shared
+            ref = f" (document #{other_doc_id})" if other_doc_id is not None else ""
+            summary.checks.append(
+                CheckResult(
+                    name="iban_unique_supplier",
+                    status="FAILED",
+                    expected="IBAN belongs only to this supplier",
+                    found=f"Already used by {other_name}{ref}",
+                    detail="Cross-supplier IBAN sharing detected.",
+                )
+            )
+            summary.findings.append(
+                Finding(
+                    code="shared_iban_other_supplier",
+                    severity="critical",
+                    category="iban",
+                    message=f"IBAN {ext_masked} already belongs to another supplier: {other_name}{ref}.",
+                    evidence=mask_ibans_in_text(inv.iban.evidence),
+                    related_document_id=other_doc_id,
+                )
+            )
+            return
+
+        # Check whether this unsaved supplier previously submitted a non-rejected invoice with a DIFFERENT IBAN.
+        for prev in (earlier_documents or []):
+            if prev.get("document_type") != "invoice" or prev.get("status") == "REJECTED":
+                continue
+            if (prev.get("normalized_supplier") or "").strip() == norm_sup and norm_sup:
+                prev_iban = _extract_doc_iban_norm(prev)
+                if prev_iban and prev_iban != ext_norm:
+                    summary.checks.append(
+                        CheckResult(
+                            name="iban_trusted_match",
+                            status="FAILED",
+                            expected=mask_iban(prev_iban),
+                            found=ext_masked,
+                            detail=f"IBAN differs from earlier invoice #{prev['id']} for this supplier.",
+                        )
+                    )
+                    summary.findings.append(
+                        Finding(
+                            code="iban_mismatch",
+                            severity="high",
+                            category="iban",
+                            message=(
+                                f"IBAN {ext_masked} differs from earlier invoice #{prev['id']} "
+                                f"({mask_iban(prev_iban)}) for {sup_name}."
+                            ),
+                            evidence=mask_ibans_in_text(inv.iban.evidence),
+                            related_document_id=int(prev["id"]),
+                        )
+                    )
+                    return
+
+        # Valid, unused IBAN from a new vendor: mark New Vendor - Not Verified (allowed into Ready to Pay!).
+        summary.is_new_vendor = True
         summary.checks.append(
             CheckResult(
                 name="iban_trusted_match",
-                status="FAILED",
-                expected="Known trusted supplier",
-                found=sup_name or "(missing)",
-                detail="Supplier not found in trusted directory.",
+                status="PASSED",
+                expected="Saved vendor or valid unused IBAN",
+                found=ext_masked,
+                detail="New vendor with valid unused IBAN; must be verified via trusted contact before payment.",
             )
         )
         summary.findings.append(
             Finding(
                 code="unknown_supplier",
-                severity="high",
+                severity="low",
                 category="supplier",
-                message=f"Unknown supplier {sup_name!r}; verify before paying.",
+                message=f"New vendor {sup_name!r} is not verified yet; confirm via trusted contact before paying.",
                 evidence=inv.supplier_name.evidence,
             )
         )
@@ -1140,6 +1368,14 @@ def _check_iban_and_supplier(
                 detail="No invoice IBAN to compare against trusted record.",
             )
         )
+        summary.findings.append(
+            Finding(
+                code="missing_iban",
+                severity="medium",
+                category="iban",
+                message="Invoice is missing a bank account (IBAN).",
+            )
+        )
         return
 
     ext_norm = normalize_iban(ext_iban)
@@ -1160,10 +1396,35 @@ def _check_iban_and_supplier(
         summary.findings.append(
             Finding(
                 code="invalid_iban",
-                severity="high",
+                severity="critical",
                 category="iban",
                 message=f"Invoice IBAN {ext_masked} failed check-digit validation.",
                 evidence=mask_ibans_in_text(inv.iban.evidence),
+            )
+        )
+        return
+
+    shared = _find_iban_owner_other_supplier(ext_norm, norm_sup, trusted_suppliers, earlier_documents or [])
+    if shared is not None:
+        other_name, other_doc_id = shared
+        ref = f" (document #{other_doc_id})" if other_doc_id is not None else ""
+        summary.checks.append(
+            CheckResult(
+                name="iban_unique_supplier",
+                status="FAILED",
+                expected="IBAN belongs only to this supplier",
+                found=f"Already used by {other_name}{ref}",
+                detail="Cross-supplier IBAN sharing detected.",
+            )
+        )
+        summary.findings.append(
+            Finding(
+                code="shared_iban_other_supplier",
+                severity="critical",
+                category="iban",
+                message=f"IBAN {ext_masked} already belongs to another supplier: {other_name}{ref}.",
+                evidence=mask_ibans_in_text(inv.iban.evidence),
+                related_document_id=other_doc_id,
             )
         )
         return
@@ -1355,12 +1616,17 @@ def _check_suspicious_text(doc_read: DocumentReadResult, summary: ChecksSummary)
             CheckResult(name="hidden_text", status="PASSED", detail="No hidden text detected by PyMuPDF trace.")
         )
 
-    # Phrase detection across visible text (and note incomplete coverage honestly)
+    # Phrase + structural (target + directive) detection across visible text (incomplete by nature).
     hits: list[str] = []
     for pat in SUSPICIOUS_PHRASE_PATTERNS:
         m = re.search(pat, doc_read.visible_text_for_model, re.IGNORECASE)
         if m:
             hits.append(m.group(0))
+    if not hits:
+        for seg in re.split(r"[\r\n.;]+", doc_read.visible_text_for_model or ""):
+            if _TARGET_TERMS_RE.search(seg) and _DIRECTIVE_ACTION_RE.search(seg):
+                hits.append(seg.strip()[:120])
+                break
     if hits:
         summary.checks.append(
             CheckResult(
@@ -1471,6 +1737,67 @@ def _check_required_and_evidence(extraction: VerifiedExtractionResult, summary: 
                 )
 
 
+def _check_single_invoice_and_partial(
+    extraction: VerifiedExtractionResult,
+    doc_read: DocumentReadResult,
+    summary: ChecksSummary,
+) -> None:
+    """Detect multiple distinct invoice numbers or partial-payment wording inside one PDF."""
+    if extraction.document_type != "invoice":
+        return
+    vis = doc_read.visible_text_for_model or ""
+
+    found_nums: dict[str, str] = {}
+    for m in _MULTI_INV_NUM_RE.finditer(vis):
+        raw_num = m.group(1).strip().rstrip(".,;:")
+        norm = normalize_invoice_number(raw_num)
+        if not norm or norm in _NON_INV_NUM_WORDS or not any(ch.isdigit() for ch in norm):
+            continue
+        found_nums.setdefault(norm, raw_num)
+    if len(found_nums) > 1:
+        listed = ", ".join(list(found_nums.values())[:4])
+        summary.checks.append(
+            CheckResult(
+                name="single_invoice_in_pdf",
+                status="FAILED",
+                expected="Single invoice per PDF",
+                found=f"{len(found_nums)} invoice numbers ({listed})",
+                detail="Multiple distinct invoice numbers found in one file.",
+            )
+        )
+        summary.findings.append(
+            Finding(
+                code="multiple_invoices_in_pdf",
+                severity="medium",
+                category="extraction",
+                message=f"Multiple distinct invoice numbers detected in one file: {listed}.",
+                evidence=listed,
+            )
+        )
+    else:
+        summary.checks.append(
+            CheckResult(
+                name="single_invoice_in_pdf",
+                status="PASSED",
+                expected="Single invoice per PDF",
+                found=next(iter(found_nums.values()), "1 invoice"),
+                detail="Single invoice number detected in visible text.",
+            )
+        )
+
+    pm = _PARTIAL_PAYMENT_RE.search(vis)
+    if pm:
+        summary.findings.append(
+            Finding(
+                code="partial_payment",
+                severity="medium",
+                category="arithmetic",
+                message=f"Partial payment or deposit wording detected ({pm.group(0)!r}); requires review.",
+                evidence=pm.group(0),
+            )
+        )
+
+
 def run_all_checks(
     *,
     sha256: str,
@@ -1483,9 +1810,10 @@ def run_all_checks(
     """Run all deterministic checks and return structured ChecksSummary."""
     summary = ChecksSummary()
     _check_suspicious_text(doc_read, summary)
+    _check_single_invoice_and_partial(extraction, doc_read, summary)
     _check_required_and_evidence(extraction, summary)
     _check_duplicates(sha256, extraction, earlier_documents, summary)
-    _check_iban_and_supplier(extraction, trusted_suppliers, summary)
+    _check_iban_and_supplier(extraction, trusted_suppliers, summary, earlier_documents=earlier_documents)
     _check_arithmetic(extraction, doc_read, summary)
     _check_dates(extraction, as_of, summary)
     return summary

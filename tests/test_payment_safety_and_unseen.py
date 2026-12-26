@@ -97,10 +97,15 @@ def _login(client, username: str, password: str) -> None:
 
 
 def test_strict_proposal_priority_order() -> None:
-    """Flag-as-suspicious > Reject (duplicate) > Ask supplier (unknown supplier / math / dates)."""
+    """Exact first-matching-rule-wins order:
+    1. REJECTED: confirmed_duplicate, invalid_iban, shared_iban_other_supplier
+    2. NEEDS REVIEW: hidden_text / instruction_to_reader, bank_change_announced / iban_mismatch,
+       reused_number_diff_amount, bad math / dates / missing data
+    3. READY TO PAY: all passed, OR new vendor with valid unused IBAN (unknown_supplier alone)
+    """
     ext = VerifiedExtractionResult(document_type="invoice", invoice=VerifiedInvoiceFields())
 
-    # Injection beats confirmed duplicate
+    # Rule 1 (REJECTED) beats Rule 2 (NEEDS REVIEW)
     p_inj = propose_action(
         ext,
         ChecksSummary(
@@ -110,38 +115,44 @@ def test_strict_proposal_priority_order() -> None:
             ]
         ),
     )
-    assert p_inj.proposed_action == "FLAG_AS_SUSPICIOUS"
+    assert p_inj.status == "REJECTED" and p_inj.proposed_action == "REJECT"
 
-    # Changed IBAN beats confirmed duplicate
     p_iban = propose_action(
         ext,
         ChecksSummary(
             findings=[
-                Finding("confirmed_duplicate", "critical", "duplicate", "dup"),
+                Finding("shared_iban_other_supplier", "critical", "iban", "shared"),
                 Finding("iban_mismatch", "high", "iban", "changed"),
             ]
         ),
     )
-    assert p_iban.proposed_action == "FLAG_AS_SUSPICIOUS"
+    assert p_iban.status == "REJECTED" and p_iban.proposed_action == "REJECT"
 
-    # Reused number w/ different amount beats confirmed duplicate
-    p_reused = propose_action(
+    p_inv = propose_action(
         ext,
         ChecksSummary(
             findings=[
-                Finding("confirmed_duplicate", "critical", "duplicate", "dup"),
-                Finding("reused_number_diff_amount", "high", "duplicate", "tampered"),
+                Finding("invalid_iban", "critical", "iban", "bad"),
+                Finding("arithmetic_mismatch", "medium", "arithmetic", "math"),
             ]
         ),
     )
-    assert p_reused.proposed_action == "FLAG_AS_SUSPICIOUS"
+    assert p_inv.status == "REJECTED" and p_inv.proposed_action == "REJECT"
 
-    # Unknown supplier proposes ASK_SUPPLIER (not FLAG_AS_SUSPICIOUS)
+    # Rule 2: changed details / injection / changed IBAN -> FLAGGED (Needs Review)
+    p_reused = propose_action(
+        ext,
+        ChecksSummary(findings=[Finding("reused_number_diff_amount", "high", "duplicate", "tampered")]),
+    )
+    assert p_reused.status == "FLAGGED" and p_reused.proposed_action == "FLAG_AS_SUSPICIOUS"
+
+    # Rule 3: New vendor alone (valid unused IBAN, zero other issues) -> PENDING_APPROVAL (Ready to Pay)
     p_unk = propose_action(
         ext,
-        ChecksSummary(findings=[Finding("unknown_supplier", "high", "supplier", "new")]),
+        ChecksSummary(findings=[Finding("unknown_supplier", "low", "supplier", "new")], is_new_vendor=True),
     )
-    assert p_unk.proposed_action == "ASK_SUPPLIER"
+    assert p_unk.status == "PENDING_APPROVAL" and p_unk.proposed_action == "APPROVE_FOR_PAYMENT"
+    assert "new vendor" in p_unk.reason.lower()
 
 
 def test_unseen_injection_wording_and_reused_number_diff_amount() -> None:
@@ -432,9 +443,10 @@ def test_web_edit_after_approval_cancels_approval_and_unauthorized_blocked(tmp_p
     db_path = tmp_path / "web_safe.db"
     outbox = tmp_path / "outbox"
     hold = tmp_path / "hold"
+    celtic_iban = "DK5000400440116243"  # unique valid ISO 13616 IBAN (does not collide with seeded Northstar)
     seed_trusted_suppliers(
         db_path,
-        [{"name": "Celtic BioLabs", "email": "ap@celtic.example", "phone": "+353-1-555-0100", "iban": TRUSTED_IBAN}],
+        [{"name": "Celtic BioLabs", "email": "ap@celtic.example", "phone": "+353-1-555-0100", "iban": celtic_iban}],
     )
     pdf = tmp_path / "cb_web.pdf"
     _make_pdf(
@@ -446,7 +458,7 @@ def test_web_edit_after_approval_cancels_approval_and_unauthorized_blocked(tmp_p
             "Invoice Date: 2026-12-20",
             "Due Date: 2027-01-20",
             "Currency: EUR",
-            f"IBAN: {TRUSTED_IBAN}",
+            f"IBAN: {celtic_iban}",
             "Lab analysis x 1 @ 100.00 = 100.00 (VAT 21%)",
             "Subtotal: EUR 100.00",
             "VAT (21%): EUR 21.00",
@@ -467,7 +479,7 @@ def test_web_edit_after_approval_cancels_approval_and_unauthorized_blocked(tmp_p
             invoice_date=_f("2026-12-20", "Invoice Date: 2026-12-20"),
             due_date=_f("2027-01-20", "Due Date: 2027-01-20"),
             currency=_f("EUR", "Currency: EUR"),
-            iban=_f(TRUSTED_IBAN, f"IBAN: {TRUSTED_IBAN}"),
+            iban=_f(celtic_iban, f"IBAN: {celtic_iban}"),
             subtotal=_f("100.00", "Subtotal: EUR 100.00"),
             vat_amount=_f("21.00", "VAT (21%): EUR 21.00"),
             total=_f("121.00", "Total: EUR 121.00"),

@@ -548,10 +548,10 @@ def test_edit_after_reject_on_hold_waiting_keeps_approved_locked(
 def test_add_new_verified_supplier_unlocks_payment_and_blocks_duplicates(
     seeded_db: Path, tmp_path: Path
 ) -> None:
-    """Unknown supplier invoice is flagged until verified & added with valid IBAN, then pays cleanly.
+    """New vendor with valid unused IBAN lands in Ready to Pay labeled 'New Vendor - Not Verified'.
     Existing suppliers cannot be overwritten via /add-supplier.
     """
-    new_sup_iban = "DE97999900001111222233"  # valid ISO 13616 synthetic check digits
+    new_sup_iban = "PL61109010140000071219812874"  # valid ISO 13616 unique synthetic IBAN
     pdf = tmp_path / "new_supplier.pdf"
     doc = fitz.open()
     page = doc.new_page()
@@ -601,7 +601,7 @@ def test_add_new_verified_supplier_unlocks_payment_and_blocks_duplicates(
         ),
     )
     res = process_document(pdf, db_path=seeded_db, extractor=_SingleResultExtractor(ext), as_of=date(2026, 12, 26))
-    assert res["status"] == "FLAGGED"
+    assert res["status"] == "PENDING_APPROVAL"
 
     app, settings = _make_test_app(seeded_db, tmp_path)
     client = app.test_client()
@@ -777,44 +777,44 @@ def test_approver_edit_and_override_blank_rejected_and_approved_docs(
     assert "Saved edits" in edit_blank_html
     assert OLD_IBAN not in edit_blank_html  # full IBAN must stay hidden!
 
+    # 2. Blank PDF edited without line items stays Needs Review and CANNOT be paid ("No Approve Anyway").
     res_pay_blank = client.post(
         f"/documents/{r_blank['document_id']}/decide",
         data={"csrf_token": tok, "action": "APPROVE_FOR_PAYMENT", "reason": "Verified manually", "confirm_override": "1"},
         follow_redirects=True,
     )
-    assert "mock payment instruction created (Paid)" in res_pay_blank.get_data(as_text=True)
     blank_pay = settings.outbox_dir / f"payment_doc_{r_blank['document_id']}.json"
-    assert blank_pay.exists()
-    assert OLD_IBAN not in blank_pay.read_text(encoding="utf-8")
+    assert not blank_pay.exists()
+    assert "cannot be paid" in res_pay_blank.get_data(as_text=True).lower()
+    assert "Approve Anyway" not in res_pay_blank.get_data(as_text=True)
 
-    # 3. Rejected document with arithmetic error: requires reason AND second confirmation to override
+    # 3. Rejected document: CANNOT be paid directly; must reopen with written reason first.
     client.post(
         f"/documents/{r_rej_src['document_id']}/decide",
         data={"csrf_token": tok, "action": "REJECT", "reason": "Initial rejection test"},
         follow_redirects=True,
     )
-    res_rej_no_reason = client.post(
+    res_rej_blocked = client.post(
         f"/documents/{r_rej_src['document_id']}/decide",
-        data={"csrf_token": tok, "action": "APPROVE_FOR_PAYMENT", "reason": "   "},
+        data={"csrf_token": tok, "action": "APPROVE_FOR_PAYMENT", "reason": "Try pay while rejected", "confirm_override": "1"},
         follow_redirects=True,
     )
-    assert "reason is required" in res_rej_no_reason.get_data(as_text=True).lower()
+    assert "reopen" in res_rej_blocked.get_data(as_text=True).lower()
+    assert not (settings.outbox_dir / f"payment_doc_{r_rej_src['document_id']}.json").exists()
 
-    res_rej_no_confirm = client.post(
-        f"/documents/{r_rej_src['document_id']}/decide",
-        data={"csrf_token": tok, "action": "APPROVE_FOR_PAYMENT", "reason": "Confirmed by CFO override"},
+    # Reopen with written reason reruns all checks -> FLAGGED (arithmetic error -> Needs Review) -> still BLOCKED from payment!
+    client.post(
+        f"/documents/{r_rej_src['document_id']}/reopen",
+        data={"csrf_token": tok, "reason": "Reopened to verify supplier correction"},
         follow_redirects=True,
     )
-    assert "second confirmation" in res_rej_no_confirm.get_data(as_text=True).lower()
-
-    res_rej_ok = client.post(
+    res_rej_still_blocked = client.post(
         f"/documents/{r_rej_src['document_id']}/decide",
-        data={"csrf_token": tok, "action": "APPROVE_FOR_PAYMENT", "reason": "Confirmed by CFO override", "confirm_override": "1"},
+        data={"csrf_token": tok, "action": "APPROVE_FOR_PAYMENT", "reason": "Try pay Needs Review", "confirm_override": "1"},
         follow_redirects=True,
     )
-    rej_ok_html = res_rej_ok.get_data(as_text=True)
-    assert "mock payment instruction created (Paid)" in rej_ok_html
-    assert (settings.outbox_dir / f"payment_doc_{r_rej_src['document_id']}.json").exists()
+    assert "cannot be paid" in res_rej_still_blocked.get_data(as_text=True).lower()
+    assert not (settings.outbox_dir / f"payment_doc_{r_rej_src['document_id']}.json").exists()
 
     # 4. Approved document with existing payment instruction: warns & requires confirmation before changing
     client.post(
@@ -859,7 +859,8 @@ def test_approver_edit_and_override_blank_rejected_and_approved_docs(
     # 5. Activity Log shows who, reason, failed checks, missing payment fields, and old -> new values (no full IBAN)
     audit_html = client.get("/audit").get_data(as_text=True)
     assert "alice" in audit_html
-    assert "Confirmed by CFO override" in audit_html
+    assert "Reopened to verify supplier correction" in audit_html
+    assert "Hold pending review" in audit_html
     assert "Typed values from physical copy" in audit_html
     assert "NEW-REF-2" in audit_html
     assert OLD_IBAN not in audit_html
@@ -1041,55 +1042,48 @@ def test_eight_status_tabs_exact_counts_and_transitions(
         "All",
         "Ready to Pay",
         "Needs Review",
-        "On Hold",
-        "Waiting for Supplier",
+        "Rejected",
         "Approved",
         "Paid",
-        "Rejected",
     ]
     assert list(tabs.keys()) == expected_labels
     assert tabs == {
         "All": 4,
         "Ready to Pay": 1,
-        "Needs Review": 3,
-        "On Hold": 0,
-        "Waiting for Supplier": 0,
+        "Needs Review": 2,
+        "Rejected": 1,
         "Approved": 0,
         "Paid": 0,
-        "Rejected": 0,
     }
     assert sum(tabs[k] for k in expected_labels[1:]) == tabs["All"]
 
-    # Suggested Reject / Put on Hold stay under Needs Review and are clearly labeled as suggestions
-    assert "Suggested: Reject" in all_html
+    # Duplicate (#3) is auto-sorted into Rejected; suggested Put on Hold / Message Supplier stay in Needs Review
+    assert "03_duplicate_supplier_a.pdf" in client.get("/?status=REJECTED").get_data(as_text=True)
     assert "Suggested: Put on Hold" in all_html
     assert "Suggested: Message Supplier" in all_html
 
     # Empty tabs show friendly messages
-    assert "No documents are on hold right now." in client.get("/?status=ON_HOLD").get_data(as_text=True)
-    assert "Not waiting on any suppliers right now." in client.get("/?status=AWAITING_SUPPLIER").get_data(as_text=True)
     assert "No approved documents are waiting for payment verification." in client.get("/?status=APPROVED").get_data(as_text=True)
     assert "No documents have been verified as paid yet." in client.get("/?status=PAID").get_data(as_text=True)
-    assert "No rejected documents." in client.get("/?status=REJECTED").get_data(as_text=True)
 
     # Confirm decision buttons on detail page include Message Supplier, Put on Hold, and Reject
     d3_html = client.get(f"/documents/{r3['document_id']}").get_data(as_text=True)
     assert "Message Supplier" in d3_html and 'value="ASK_SUPPLIER"' in d3_html
     tok = _extract_csrf(d3_html)
 
-    # Click Reject on duplicate (#3) -> moves to Rejected only
+    # Click Reject on duplicate (#3) -> Rejected
     client.post(
         f"/documents/{r3['document_id']}/decide",
         data={"csrf_token": tok, "action": "REJECT", "reason": "Confirmed duplicate"},
         follow_redirects=True,
     )
-    # Click Put on Hold on bank-change letter (#5) -> moves to On Hold only
+    # Click Put on Hold on bank-change letter (#5) -> stays under Needs Review tab
     client.post(
         f"/documents/{r5['document_id']}/decide",
         data={"csrf_token": tok, "action": "FLAG_AS_SUSPICIOUS", "reason": "Waiting for callback"},
         follow_redirects=True,
     )
-    # Click Message Supplier on bad arithmetic invoice (#4) -> moves to Waiting for Supplier only
+    # Click Message Supplier on bad arithmetic invoice (#4) -> stays under Needs Review tab
     client.post(
         f"/documents/{r4['document_id']}/decide",
         data={"csrf_token": tok, "action": "ASK_SUPPLIER", "reason": "Ask supplier to fix total"},
@@ -1106,12 +1100,10 @@ def test_eight_status_tabs_exact_counts_and_transitions(
     assert tabs_after == {
         "All": 4,
         "Ready to Pay": 0,
-        "Needs Review": 0,
-        "On Hold": 1,
-        "Waiting for Supplier": 1,
+        "Needs Review": 2,
+        "Rejected": 1,
         "Approved": 0,
         "Paid": 1,
-        "Rejected": 1,
     }
     assert "03_duplicate_supplier_a.pdf" in client.get("/?status=REJECTED").get_data(as_text=True)
     assert "05_bank_change_letter_supplier_a.pdf" in client.get("/?status=ON_HOLD").get_data(as_text=True)

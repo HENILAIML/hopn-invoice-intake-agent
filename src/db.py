@@ -282,9 +282,10 @@ def get_earlier_documents_for_dup_check(
     if exclude_document_id is None:
         rows = conn.execute(
             """
-            SELECT id, sha256, document_type, status, normalized_supplier,
+            SELECT id, sha256, document_type, status, supplier_name, normalized_supplier,
                    invoice_number, normalized_invoice_number, invoice_date_iso,
-                   currency, total, executed_at, deleted_at
+                   currency, total, extracted_iban_masked, verified_extraction_json,
+                   executed_at, deleted_at
             FROM documents
             WHERE status != 'FAILED'
               AND (
@@ -302,13 +303,14 @@ def get_earlier_documents_for_dup_check(
     else:
         rows = conn.execute(
             """
-            SELECT id, sha256, document_type, status, normalized_supplier,
+            SELECT id, sha256, document_type, status, supplier_name, normalized_supplier,
                    invoice_number, normalized_invoice_number, invoice_date_iso,
-                   currency, total, executed_at, deleted_at
+                   currency, total, extracted_iban_masked, verified_extraction_json,
+                   executed_at, deleted_at
             FROM documents
             WHERE status != 'FAILED' AND id != ?
               AND (
-                deleted_at IS NULL
+                (id < ? AND deleted_at IS NULL)
                 OR EXISTS (
                     SELECT 1 FROM executions e
                     WHERE e.document_id = documents.id
@@ -318,7 +320,7 @@ def get_earlier_documents_for_dup_check(
               )
             ORDER BY id
             """,
-            (exclude_document_id,),
+            (exclude_document_id, exclude_document_id),
         ).fetchall()
     return [dict(r) for r in rows]
 
@@ -446,7 +448,7 @@ def list_documents(db_path: Path) -> list[dict[str, Any]]:
         rows = conn.execute(
             """
             SELECT id, filename, COALESCE(display_name, filename) AS display_name,
-                   document_type, status, proposed_action,
+                   document_type, status, proposed_action, proposal_reason,
                    confidence, overdue, overdue_days, supplier_name,
                    invoice_number, invoice_date_iso, due_date_iso, currency, total, decided_action, decided_by,
                    error_message, created_at

@@ -158,10 +158,17 @@ def _apply_decision(
             raise ApprovalError(f"Document #{doc_id} not found.")
         if doc["status"] == "FAILED":
             raise ApprovalError(f"Document #{doc_id} is FAILED and cannot be approved.")
-        if doc["decided_action"] is not None or doc["status"] not in REVIEWABLE_STATUSES:
+        if doc["decided_action"] is not None or (
+            doc["status"] not in REVIEWABLE_STATUSES
+            and not (doc["status"] == "REJECTED" and doc["decided_action"] is None)
+        ):
             raise ApprovalError(
                 f"Document #{doc_id} is already decided (status={doc['status']}, action={doc['decided_action']}). "
                 "A decided document is final."
+            )
+        if action == "APPROVE_FOR_PAYMENT" and doc["status"] == "REJECTED":
+            raise ApprovalError(
+                "Rejected bill cannot be paid. Reopen with a written reason first."
             )
 
         if decision_type == "APPROVE_PROPOSED" and action != doc["proposed_action"]:
@@ -1009,6 +1016,10 @@ def get_payment_hard_blocks(db_path: Path, doc_id: int) -> list[str]:
         doc = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
         if doc is None:
             return ["Document not found."]
+        if doc["status"] == "REJECTED":
+            blocks.append("Rejected bill cannot be paid. Reopen with a written reason first.")
+        elif doc["status"] != "PENDING_APPROVAL" and doc["status"] not in ("APPROVED", "APPROVED_FOR_PAYMENT"):
+            blocks.append("Needs Review bills cannot be paid. Edit or reopen with a written reason to rerun all checks.")
         if doc["document_type"] == "supplier_letter":
             blocks.append("A bank-change letter can never be approved for payment.")
         missing = get_missing_payment_fields(doc)
@@ -1016,6 +1027,9 @@ def get_payment_hard_blocks(db_path: Path, doc_id: int) -> list[str]:
             blocks.append(f"Missing required payment field(s): {', '.join(missing)}.")
 
         if doc["document_type"] == "invoice":
+            curr_val = (doc["currency"] or "").strip().upper()
+            if curr_val and curr_val != "EUR":
+                blocks.append(f"Unsupported currency {curr_val} cannot be paid (only EUR is supported).")
             total_dec = parse_decimal(doc["total"])
             if total_dec is not None and total_dec <= Decimal("0"):
                 blocks.append("Zero or negative invoice total cannot be paid.")
@@ -1040,12 +1054,20 @@ def get_payment_hard_blocks(db_path: Path, doc_id: int) -> list[str]:
         }
         if "confirmed_duplicate" in finding_codes:
             blocks.append("Confirmed duplicate invoice cannot be paid.")
+        if "shared_iban_other_supplier" in finding_codes:
+            blocks.append("This IBAN already belongs to another supplier and cannot be paid.")
         if "credit_note_or_negative" in finding_codes and not any("Credit note" in b or "Zero or negative" in b for b in blocks):
             blocks.append("Credit note or negative invoice cannot be paid.")
         if "unknown_supplier" in finding_codes or "no_trusted_iban" in finding_codes:
-            blocks.append("Supplier / IBAN must first be verified and added through a trusted contact.")
+            blocks.append("New vendor must be verified via a trusted contact before payment.")
         if "iban_mismatch" in finding_codes or "invalid_iban" in finding_codes:
             blocks.append("Changed or invalid IBAN must first be verified via trusted-contact two-step check.")
+        other_unresolved = finding_codes - {
+            "confirmed_duplicate", "shared_iban_other_supplier", "credit_note_or_negative",
+            "unknown_supplier", "no_trusted_iban", "iban_mismatch", "invalid_iban",
+        }
+        if other_unresolved:
+            blocks.append("Unresolved check issues must be fixed and rechecked before payment.")
 
         # Re-check live IBAN against trusted_suppliers even if findings were stale
         if doc["document_type"] == "invoice" and not ("unknown_supplier" in finding_codes):
@@ -1714,6 +1736,14 @@ def add_trusted_supplier(
                 f"Supplier {existing['name']!r} already exists. "
                 "Existing suppliers cannot be overwritten — use the two-step OTP IBAN change flow instead."
             )
+        iban_owner = conn.execute(
+            "SELECT name, trusted_iban FROM trusted_suppliers WHERE trusted_iban IS NOT NULL AND trusted_iban != ''"
+        ).fetchall()
+        for row in iban_owner:
+            if normalize_iban(row["trusted_iban"]) == iban_norm:
+                raise ApprovalError(
+                    f"This IBAN already belongs to another trusted supplier ({row['name']})."
+                )
         cur = conn.execute(
             """
             INSERT INTO trusted_suppliers (
@@ -1748,3 +1778,79 @@ def add_trusted_supplier(
         raise
     finally:
         conn.close()
+
+
+def verify_new_vendor_and_approve(
+    db_path: Path,
+    doc_id: int,
+    *,
+    email: str,
+    phone: str | None = None,
+    note: str,
+    confirm_trusted_contact: bool,
+    user: str,
+    outbox_dir: Path,
+    hold_dir: Path,
+) -> dict[str, Any]:
+    """Server-enforced flow: verify a New Vendor via trusted contact, save it, recheck, then approve.
+
+    Never trusts invoice contact text alone: requires an explicit trusted-contact confirmation
+    checkbox, a valid email address, and a written note explaining how the vendor and IBAN
+    were verified. Saves the vendor into trusted_suppliers ONLY after this check passes.
+    """
+    reviewer = _assert_not_blank(user, "Approver name")
+    if not confirm_trusted_contact:
+        raise ApprovalError(
+            "Please confirm that you verified this new vendor and IBAN through a trusted contact."
+        )
+    note_clean = _assert_not_blank(note, "How it was checked")
+    email_clean = _assert_not_blank(email, "Trusted email")
+
+    conn = connect(db_path)
+    try:
+        doc = conn.execute("SELECT * FROM documents WHERE id = ? AND deleted_at IS NULL", (doc_id,)).fetchone()
+        if doc is None:
+            raise ApprovalError(f"Document #{doc_id} not found.")
+        if doc["status"] != "PENDING_APPROVAL":
+            raise ApprovalError(
+                f"Only Ready to Pay documents can use Verify & Approve (current status: {doc['status']})."
+            )
+        if doc["document_type"] != "invoice" or not doc["verified_extraction_json"]:
+            raise ApprovalError("Only verified invoices can be approved for payment.")
+        sup_name = (doc["supplier_name"] or "").strip()
+        if not sup_name:
+            raise ApprovalError("Supplier name is missing on this invoice.")
+        ext = VerifiedExtractionResult.model_validate_json(doc["verified_extraction_json"])
+        inv_iban = normalize_iban(ext.invoice.iban.value) if (ext.invoice and ext.invoice.iban.value) else ""
+        if not inv_iban:
+            raise ApprovalError("Invoice IBAN is missing and cannot be verified.")
+        bad_codes = {
+            r["code"]
+            for r in conn.execute(
+                "SELECT code FROM findings WHERE document_id = ? AND resolved = 0", (doc_id,)
+            ).fetchall()
+        } - {"unknown_supplier"}
+        if bad_codes:
+            raise ApprovalError(
+                f"Cannot verify & approve while other issues remain: {', '.join(sorted(bad_codes))}."
+            )
+    finally:
+        conn.close()
+
+    added = add_trusted_supplier(
+        db_path,
+        supplier_name=sup_name,
+        email=email_clean,
+        phone=phone,
+        iban=inv_iban,
+        user=reviewer,
+        note=note_clean,
+        document_id=doc_id,
+    )
+    rch = recheck_document(db_path, doc_id, user=reviewer)
+    if rch["new_status"] != "PENDING_APPROVAL":
+        raise ApprovalError(
+            f"Vendor was saved, but after rechecking this invoice moved to {rch['new_status']} and was NOT paid."
+        )
+    approved = approve_document(db_path, doc_id, user=reviewer, outbox_dir=outbox_dir, hold_dir=hold_dir)
+    return {"supplier": added, "recheck": rch, "approval": approved}
