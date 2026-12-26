@@ -28,3 +28,9 @@ hold_list/
 Thumbs.db
 .vscode/
 .idea/
+
+.env
+venv/
+.venv/
+__pycache__/
+*.db
