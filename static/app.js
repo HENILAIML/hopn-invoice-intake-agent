@@ -146,6 +146,17 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
+  // Reset submit buttons if the browser restores a page from bfcache (Back/Forward)
+  window.addEventListener("pageshow", () => {
+    document.querySelectorAll("form[data-loading-text] button[type='submit']").forEach((btn) => {
+      if (btn.dataset.originalText) {
+        btn.textContent = btn.dataset.originalText;
+      }
+      btn.disabled = false;
+      btn.classList.remove("is-loading");
+    });
+  });
+
   // 6. Auto-open a <details> section when clicking a shortcut link or arriving with #edit-section
   const openDetailsById = (targetId) => {
     const details = targetId ? document.getElementById(targetId) : null;

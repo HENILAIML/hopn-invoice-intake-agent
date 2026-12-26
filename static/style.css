@@ -853,11 +853,13 @@ tbody tr:last-child td { border-bottom: none; }
   padding: 0.78rem 0.95rem;
   border-radius: var(--radius-sm);
   font-size: 0.9rem;
-  line-height: 1.45;
+  line-height: 1.5;
   margin-bottom: 0.95rem;
-  display: flex;
-  flex-direction: column;
-  gap: 0.3rem;
+  display: block;
+}
+.soft-alert > div + div,
+.soft-alert > form {
+  margin-top: 0.3rem;
 }
 .soft-alert-amber {
   background: #fffbeb;

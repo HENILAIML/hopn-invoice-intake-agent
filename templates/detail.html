@@ -182,10 +182,6 @@
       {% endif %}
 
       {% if is_new_vendor %}
-      <div class="soft-alert soft-alert-amber mb-1">
-        <strong>New Vendor - Not Verified.</strong>
-        Confirm <strong>{{ doc.supplier_name }}</strong> and their IBAN (<strong>{{ doc.extracted_iban_masked }}</strong>) using a trusted contact before approving. The vendor will only be saved after you verify below.
-      </div>
       <form method="post" action="{{ url_for('action_verify_and_approve', doc_id=doc.id) }}" class="mb-1">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="edit-grid mb-1">

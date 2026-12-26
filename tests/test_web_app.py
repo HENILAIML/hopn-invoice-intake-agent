@@ -193,6 +193,21 @@ def test_auth_redirect_rate_limit_csrf_and_viewer_rbac(seeded_db: Path, tmp_path
     # Missing CSRF token is rejected with 400
     assert client.post(f"/documents/{r1['document_id']}/approve", data={}).status_code == 400
 
+    # Stale/missing CSRF token on /login re-renders a fresh login form (HTTP 400) instead of a dead page
+    client.post("/logout", data={"csrf_token": _extract_csrf(client.get("/").get_data(as_text=True))})
+    stale_res = client.post("/login", data={"csrf_token": "stale-token", "username": "alice", "password": "wrong"})
+    assert stale_res.status_code == 400
+    stale_html = stale_res.get_data(as_text=True)
+    assert "Your login form expired. Please sign in again." in stale_html
+    fresh_tok = _extract_csrf(stale_html)
+    login_after_stale = client.post(
+        "/login",
+        data={"csrf_token": fresh_tok, "username": "bob", "password": "viewer-pass-test"},
+        follow_redirects=True,
+    )
+    assert login_after_stale.status_code == 200
+    assert "bob" in login_after_stale.get_data(as_text=True)
+
 
 def test_list_filters_approve_once_refuse_twice_and_bank_letter_blocked(
     seeded_db: Path, tmp_path: Path, sample_fake_extractor, samples_dir: Path

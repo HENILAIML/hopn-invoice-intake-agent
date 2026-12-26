@@ -55,7 +55,7 @@ from flask import (
     session,
     url_for,
 )
-from flask_wtf.csrf import CSRFProtect
+from flask_wtf.csrf import CSRFError, CSRFProtect
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from src.approval import (
@@ -459,6 +459,14 @@ def create_app(
         WTF_CSRF_TIME_LIMIT=3600,
     )
     CSRFProtect(app)
+
+    @app.errorhandler(CSRFError)
+    def _handle_csrf_error(exc: CSRFError):
+        """Re-render a fresh login form (HTTP 400) on stale login CSRF tokens instead of a dead page."""
+        if request.endpoint == "login":
+            flash("Your login form expired. Please sign in again.", "error")
+            return render_template("login.html", configured=bool(configured_users)), 400
+        return exc.description, 400
 
     configured_users = users if users is not None else _load_users_from_env()
     login_failures: dict[tuple[str, str], list[float]] = {}
